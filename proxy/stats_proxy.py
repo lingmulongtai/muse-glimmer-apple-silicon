@@ -24,7 +24,9 @@ import json
 import os
 import queue
 import re
+import select
 import signal
+import socket
 import sys
 import threading
 import time
@@ -83,6 +85,100 @@ def log(msg: str) -> None:
     ts = time.strftime("%H:%M:%S")
     sys.stderr.write(f"[{ts}] {msg}\n")
     sys.stderr.flush()
+
+
+def is_client_disconnected(sock) -> bool:
+    """Non-blocking check for client TCP FIN/RST without consuming valid data."""
+    if sock is None:
+        return True
+    try:
+        r, _, x = select.select([sock], [], [sock], 0.0)
+    except (OSError, ValueError):
+        return True
+    if x:
+        return True
+    if r:
+        try:
+            data = sock.recv(1, socket.MSG_PEEK)
+            return data == b""
+        except (BlockingIOError, InterruptedError):
+            return False
+        except OSError:
+            return True
+    return False
+
+
+def force_abort_upstream(conn, sock_holder: list, resp_holder: list | None = None) -> None:
+    """Immediately send TCP FIN/RST to upstream even while another thread blocks in read()."""
+    s = sock_holder[0] if sock_holder else None
+    if s is None:
+        s = getattr(conn, "sock", None)
+    if s is not None:
+        try:
+            s.shutdown(socket.SHUT_RDWR)
+        except Exception:
+            pass
+        try:
+            s.close()
+        except Exception:
+            pass
+    if resp_holder and resp_holder[0] is not None:
+        try:
+            resp_holder[0].close()
+        except Exception:
+            pass
+    try:
+        conn.close()
+    except Exception:
+        pass
+
+
+def start_disconnect_watcher(
+    client_sock,
+    done_ev: threading.Event,
+    cancelled_ev: threading.Event,
+    on_cancel,
+) -> threading.Thread:
+    """Watch client_sock via select() and invoke on_cancel() immediately on client close."""
+
+    def _watch():
+        while not done_ev.is_set():
+            if client_sock is None:
+                cancelled_ev.set()
+                on_cancel()
+                return
+            try:
+                r, _, x = select.select([client_sock], [], [client_sock], 0.15)
+            except (OSError, ValueError):
+                if not done_ev.is_set():
+                    cancelled_ev.set()
+                    on_cancel()
+                return
+            if done_ev.is_set():
+                return
+            if x:
+                cancelled_ev.set()
+                on_cancel()
+                return
+            if r:
+                try:
+                    data = client_sock.recv(1, socket.MSG_PEEK)
+                    if data == b"":
+                        cancelled_ev.set()
+                        on_cancel()
+                        return
+                    # Unexpected unread bytes; avoid busy-loop
+                    done_ev.wait(0.15)
+                except (BlockingIOError, InterruptedError):
+                    continue
+                except OSError:
+                    cancelled_ev.set()
+                    on_cancel()
+                    return
+
+    t = threading.Thread(target=_watch, daemon=True)
+    t.start()
+    return t
 
 
 def strip_injected_text(text: str) -> str:
@@ -817,10 +913,16 @@ class ProxyHandler(BaseHTTPRequestHandler):
             with _MAIN_COND:
                 waited = False
                 while _ACTIVE_MAIN_REQS > 0:
+                    if is_client_disconnected(self.connection):
+                        log("BG cancelled by client while waiting")
+                        return
                     if not waited:
                         log("BG deferred until active main request finishes")
                         waited = True
-                    _MAIN_COND.wait(timeout=1.0)
+                    _MAIN_COND.wait(timeout=0.25)
+            if is_client_disconnected(self.connection):
+                log("BG cancelled by client before dispatch")
+                return
         else:
             with _MAIN_COND:
                 _ACTIVE_MAIN_REQS += 1
@@ -865,10 +967,25 @@ class ProxyHandler(BaseHTTPRequestHandler):
     ):
         t0 = time.monotonic()
         conn = http.client.HTTPConnection(UPSTREAM_HOST, UPSTREAM_PORT, timeout=1200)
+        sock_holder: list = [None]
+        resp_holder: list = [None]
+        done_ev = threading.Event()
+        cancelled_ev = threading.Event()
+
+        def abort_now():
+            force_abort_upstream(conn, sock_holder, resp_holder)
+
         try:
+            conn.connect()
+            sock_holder[0] = conn.sock
+            start_disconnect_watcher(self.connection, done_ev, cancelled_ev, abort_now)
             conn.request("POST", self.path, body=out_body, headers=headers)
             resp = conn.getresponse()
+            resp_holder[0] = resp
             data = resp.read()
+            if cancelled_ev.is_set():
+                log(f"CANCELLED (non-stream) by client after {time.monotonic() - t0:.1f}s")
+                return
             if resp.status == 200:
                 try:
                     obj = json.loads(data.decode("utf-8"))
@@ -908,10 +1025,14 @@ class ProxyHandler(BaseHTTPRequestHandler):
             ]
             self._safe_send_bytes(resp.status, resp.reason, hdrs, data)
         except Exception as e:
+            if cancelled_ev.is_set():
+                log(f"CANCELLED (non-stream) by client after {time.monotonic() - t0:.1f}s")
+                return
             err = json.dumps({"error": {"message": f"upstream error: {e}"}}).encode("utf-8")
             self._safe_send_bytes(502, "Bad Gateway", [("Content-Type", "application/json")], err)
         finally:
-            conn.close()
+            done_ev.set()
+            abort_now()
 
     def _handle_stream(
         self,
@@ -925,18 +1046,44 @@ class ProxyHandler(BaseHTTPRequestHandler):
         t0 = time.monotonic()
         ttft_sec: float | None = None
         conn = http.client.HTTPConnection(UPSTREAM_HOST, UPSTREAM_PORT, timeout=1200)
+        sock_holder: list = [None]
+        resp_holder: list = [None]
+        ev_q: "queue.Queue[object]" = queue.Queue()
+        stop_ev = threading.Event()
+        cancelled_ev = threading.Event()
+
+        def abort_now():
+            stop_ev.set()
+            force_abort_upstream(conn, sock_holder, resp_holder)
+            ev_q.put(("cancelled", None))
+
         try:
+            conn.connect()
+            sock_holder[0] = conn.sock
+            start_disconnect_watcher(self.connection, stop_ev, cancelled_ev, abort_now)
             conn.request("POST", self.path, body=out_body, headers=headers)
             resp = conn.getresponse()
+            resp_holder[0] = resp
         except Exception as e:
-            conn.close()
+            stop_ev.set()
+            force_abort_upstream(conn, sock_holder, resp_holder)
+            if cancelled_ev.is_set():
+                log(f"CANCELLED during prefill after {time.monotonic() - t0:.1f}s")
+                return
             err = json.dumps({"error": {"message": f"upstream error: {e}"}}).encode("utf-8")
             self._safe_send_bytes(502, "Bad Gateway", [("Content-Type", "application/json")], err)
             return
 
+        if cancelled_ev.is_set():
+            stop_ev.set()
+            force_abort_upstream(conn, sock_holder, resp_holder)
+            log(f"CANCELLED during prefill after {time.monotonic() - t0:.1f}s")
+            return
+
         if resp.status != 200:
             data = resp.read()
-            conn.close()
+            stop_ev.set()
+            force_abort_upstream(conn, sock_holder, resp_holder)
             self._safe_send_bytes(
                 resp.status,
                 resp.reason,
@@ -952,12 +1099,13 @@ class ProxyHandler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-cache")
             self.send_header("Connection", "close")
             self.end_headers()
-        except (BrokenPipeError, ConnectionResetError):
-            conn.close()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            cancelled_ev.set()
+            stop_ev.set()
+            force_abort_upstream(conn, sock_holder, resp_holder)
+            log(f"CANCELLED before stream headers after {time.monotonic() - t0:.1f}s")
             return
 
-        ev_q: "queue.Queue[object]" = queue.Queue()
-        stop_ev = threading.Event()
         first_token_ev = threading.Event()
         sent_role_lock = threading.Lock()
         state = {
@@ -1032,11 +1180,15 @@ class ProxyHandler(BaseHTTPRequestHandler):
         latest_usage = None
 
         def write_raw(raw: bytes) -> bool:
+            if cancelled_ev.is_set():
+                return False
             try:
                 self.wfile.write(raw)
                 self.wfile.flush()
                 return True
             except Exception:
+                cancelled_ev.set()
+                abort_now()
                 return False
 
         def flush_finish_with_stats():
@@ -1070,8 +1222,11 @@ class ProxyHandler(BaseHTTPRequestHandler):
         try:
             while True:
                 kind, val = ev_q.get()
+                if kind == "cancelled":
+                    break
                 if kind == "eof":
-                    flush_finish_with_stats()
+                    if not cancelled_ev.is_set():
+                        flush_finish_with_stats()
                     break
                 if kind == "err":
                     break
@@ -1198,10 +1353,9 @@ class ProxyHandler(BaseHTTPRequestHandler):
         finally:
             stop_ev.set()
             first_token_ev.set()
-            try:
-                conn.close()
-            except Exception:
-                pass
+            force_abort_upstream(conn, sock_holder, resp_holder)
+            if cancelled_ev.is_set():
+                log(f"CANCELLED during stream after {time.monotonic() - t0:.1f}s")
 
 
 def main():

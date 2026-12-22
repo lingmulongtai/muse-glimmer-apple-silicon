@@ -180,6 +180,26 @@ class TestStatsProxy(unittest.TestCase):
         self.assertIn("cache 18.8k", line_usage)
         self.assertIn("tok/s", line_usage)
 
+    def test_client_disconnect_watcher_propagates_immediately(self):
+        import socket
+        import threading
+
+        a, b = socket.socketpair()
+        done_ev = threading.Event()
+        cancelled_ev = threading.Event()
+        aborted = threading.Event()
+        try:
+            self.assertFalse(sp.is_client_disconnected(a))
+            sp.start_disconnect_watcher(a, done_ev, cancelled_ev, aborted.set)
+            b.shutdown(socket.SHUT_RDWR)
+            b.close()
+            self.assertTrue(aborted.wait(timeout=1.5), "Disconnect watcher did not fire promptly")
+            self.assertTrue(cancelled_ev.is_set())
+            self.assertTrue(sp.is_client_disconnected(a))
+        finally:
+            done_ev.set()
+            a.close()
+
 
 if __name__ == "__main__":
     unittest.main()
