@@ -1,0 +1,725 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+BASE_DIR="${MUSE_GLIMMER_DIR:-$HOME/.local/share/muse-glimmer}"
+LLAMA_BIN="$BASE_DIR/llama.cpp/build/bin/llama-server"
+MUSE_BIN="$BASE_DIR/muse-venv/bin/muse-inference"
+OMLX_BIN="$BASE_DIR/omlx-venv/bin/omlx"
+PROXY_SCRIPT="$BASE_DIR/stats_proxy.py"
+MODELS_DIR="$BASE_DIR/models"
+
+MODEL_4BIT="$MODELS_DIR/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
+MODEL_3BIT="$MODELS_DIR/Muse-Glimmer-1.5-30B-Q3_K_S.gguf"
+DRAFTER="$MODELS_DIR/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
+MMPROJ="$MODELS_DIR/mmproj-Muse-Glimmer-1.5-30B-INT4.gguf"
+CVEC="$MODELS_DIR/Muse-Glimmer-1.5-30B-refusal-direction.gguf"
+LORA="$MODELS_DIR/uep1up-abliteration-lora.gguf"
+EXECUTORCH_DIR="$MODELS_DIR/executorch-uep1up/metal-int4-text-vision"
+
+MLX_MODELS_DIR="$MODELS_DIR/mlx"
+MLX_MODEL_3BIT_NAME="Muse-Glimmer-1.5-30B-LayerFit-MLX-3bit"
+MLX_DRAFT_DIR="$MODELS_DIR/mlx-draft/Muse-Glimmer-1.5-30B-DFlash2-MLX-4bit"
+OMLX_DATA_DIR="$BASE_DIR/omlx-data"
+OMLX_CACHE_DIR="$BASE_DIR/omlx-cache"
+
+PID_FILE="$BASE_DIR/server.pid"
+PROXY_PID_FILE="$BASE_DIR/proxy.pid"
+META_FILE="$BASE_DIR/server.meta"
+LOG_FILE="$BASE_DIR/server.log"
+PROXY_LOG_FILE="$BASE_DIR/proxy.log"
+CACHE_DISK_DIR="${MUSE_CACHE_DISK_DIR:-$BASE_DIR/prompt-cache}"
+
+ENGINE="${MUSE_ENGINE:-llama}"
+QUANT="${MUSE_QUANT:-4bit}"
+HOST="${MUSE_HOST:-127.0.0.1}"
+PORT="${MUSE_PORT:-8080}"
+PROXY_PORT="${MUSE_PROXY_PORT:-8081}"
+CTX="${MUSE_CTX:-65536}"
+CTX_PER_SLOT="${MUSE_CTX_PER_SLOT:-65536}"
+SLOTS="${MUSE_SLOTS:-2}"
+BATCH="${MUSE_BATCH:-2048}"
+UBATCH="${MUSE_UBATCH:-512}"
+KV_TYPE="${MUSE_KV_TYPE:-f16}"
+DRAFT_N_MAX="${MUSE_DRAFT_N_MAX:-15}"
+DRAFT_SAMPLING="${MUSE_DRAFT_SAMPLING:-probabilistic}"
+TILE_ADAPTIVE="${MUSE_TILE_ADAPTIVE:-1}"
+TILE_GAMMA="${MUSE_TILE_GAMMA:-0.85}"
+MUSE_DFLASH_N="${MUSE_EXECUTORCH_DFLASH_N:-7}"
+TEMP="${MUSE_DEFAULT_TEMP:-0.55}"
+CACHE_RAM_MB="${MUSE_CACHE_RAM_MB:-8192}"
+CACHE_DISK_MAX_MB="${MUSE_CACHE_DISK_MAX_MB:-16384}"
+SCALE="${MUSE_CVEC_SCALE:-1.0}"
+EFFORT="${MUSE_EFFORT:-low}"
+MODE="lora-ja-en"
+USE_VISION=1
+USE_DFLASH=1
+USE_PROXY=1
+USE_CACHE_DISK=1
+USE_UNIFIED_SWA=1
+USE_TEMP_SLIM=1
+EXTRA_ARGS=()
+
+usage() {
+  cat <<'EOF'
+Usage: muse-glimmer-server <start|stop|restart|status|logs|top|run> [options]
+
+Commands:
+  start      Start backend (oMLX or llama-server) + Tok/s telemetry proxy
+  stop       Stop both backend server and telemetry proxy
+  restart    Stop and start (change --engine / --quant / --stock / --temp)
+  status     Show running status, engine, quant, mode, power mode, ports, and memory
+  logs       Show recent server & proxy logs (pass -f to follow server log)
+  top        Live terminal monitor of slot progress and Tok/s (llama engine)
+  run        Run backend directly in the foreground
+
+Options:
+  --engine <llama|muse|omlx> Inference backend (default: llama)
+  --quant <4bit|3bit>        Model quantization tier (default: 4bit)
+  --temp <float>             Default sampling temperature (default: 0.55)
+  --lora                     Use uep1up bilingual JA+EN Rank-2 abliteration LoRA (default on llama)
+  --cvec                     Use 3-op orthogonal control-vector projection (default on omlx)
+  --stock                    Disable refusal ablation (official stock behavior)
+  --scale <float>            Control vector projection scale (default: 1.0)
+  --effort <level>           Default reasoning_effort when omitted (default: low)
+  --port <port>              Backend listen port (default: 8080)
+  --proxy-port <p>           Telemetry proxy listen port for OpenAI clients / coding agents (default: 8081)
+  --no-temp-slim             Disable Temporary Chat prompt slimming in proxy
+  --ctx <tokens>             [llama] Unified KV pool size (default: 65536)
+  --slots <n>                [llama] Parallel request slots (default: 2)
+  --ubatch <n>               [llama] Micro-batch size (default: 512)
+  --kv-type <type>           [llama] KV cache type (default: f16)
+  --draft-n-max <n>          [llama] DFlash-2 draft block limit (default: 15 with tile-adaptive)
+  --tile-adaptive <0|1|2>    [llama] Metal MMA tile-aware adaptive DFlash-2 {0,7,15} (default: 1)
+  --draft-sampling <m>       [llama] probabilistic or greedy (default: probabilistic)
+  --no-cache-disk       Disable persistent SSD prompt cache
+  --no-unified-swa      [llama] Disable --kv-unified and --swa-full
+  --no-vision           [llama] Do not load mmproj vision encoder
+  --no-dflash           Disable DFlash-2 speculative decoding drafter
+  --no-proxy            Do not start the Tok/s telemetry proxy
+  -- <args...>          Pass extra arguments directly to backend
+EOF
+}
+
+CMD="${1:-}"
+if [[ -z "$CMD" || "$CMD" == "-h" || "$CMD" == "--help" ]]; then
+  usage
+  exit 0
+fi
+shift
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --engine)
+      ENGINE="$2"
+      shift 2
+      ;;
+    --quant)
+      QUANT="$2"
+      shift 2
+      ;;
+    --temp)
+      TEMP="$2"
+      shift 2
+      ;;
+    --lora)
+      MODE="lora-ja-en"
+      shift
+      ;;
+    --cvec)
+      MODE="refusal-ablated"
+      shift
+      ;;
+    --stock)
+      MODE="stock"
+      shift
+      ;;
+    --scale)
+      SCALE="$2"
+      shift 2
+      ;;
+    --effort)
+      EFFORT="$2"
+      shift 2
+      ;;
+    --port)
+      PORT="$2"
+      shift 2
+      ;;
+    --proxy-port)
+      PROXY_PORT="$2"
+      shift 2
+      ;;
+    --no-temp-slim)
+      USE_TEMP_SLIM=0
+      shift
+      ;;
+    --ctx)
+      CTX="$2"
+      shift 2
+      ;;
+    --slots)
+      SLOTS="$2"
+      shift 2
+      ;;
+    --ubatch)
+      UBATCH="$2"
+      shift 2
+      ;;
+    --kv-type)
+      KV_TYPE="$2"
+      shift 2
+      ;;
+    --draft-n-max)
+      DRAFT_N_MAX="$2"
+      shift 2
+      ;;
+    --tile-adaptive)
+      TILE_ADAPTIVE="$2"
+      shift 2
+      ;;
+    --draft-sampling)
+      DRAFT_SAMPLING="$2"
+      shift 2
+      ;;
+    --no-cache-disk)
+      USE_CACHE_DISK=0
+      shift
+      ;;
+    --no-unified-swa)
+      USE_UNIFIED_SWA=0
+      shift
+      ;;
+    --no-vision)
+      USE_VISION=0
+      shift
+      ;;
+    --no-dflash)
+      USE_DFLASH=0
+      shift
+      ;;
+    --no-proxy)
+      USE_PROXY=0
+      shift
+      ;;
+    -f)
+      EXTRA_ARGS+=("-f")
+      shift
+      ;;
+    --)
+      shift
+      EXTRA_ARGS+=("$@")
+      break
+      ;;
+    *)
+      EXTRA_ARGS+=("$1")
+      shift
+      ;;
+  esac
+done
+
+pid_alive() {
+  local f="$1"
+  if [[ -f "$f" ]]; then
+    local pid
+    pid="$(cat "$f" 2>/dev/null || true)"
+    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+stop_pidfile() {
+  local f="$1"
+  local label="$2"
+  if ! pid_alive "$f"; then
+    rm -f "$f"
+    return 0
+  fi
+  local pid
+  pid="$(cat "$f")"
+  echo "Stopping $label (PID $pid)..."
+  kill "$pid" 2>/dev/null || true
+  for _ in $(seq 1 75); do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      break
+    fi
+    sleep 0.2
+  done
+  if kill -0 "$pid" 2>/dev/null; then
+    kill -9 "$pid" 2>/dev/null || true
+  fi
+  rm -f "$f"
+}
+
+resolve_llama_model() {
+  if [[ "$QUANT" == "3bit" ]]; then
+    echo "$MODEL_3BIT"
+  else
+    echo "$MODEL_4BIT"
+  fi
+}
+
+write_omlx_model_settings() {
+  mkdir -p "$OMLX_DATA_DIR" "$OMLX_CACHE_DIR"
+  local dflash_json="false"
+  if [[ "$USE_DFLASH" -eq 1 && -d "$MLX_DRAFT_DIR" ]]; then
+    dflash_json="true"
+  fi
+  cat > "$OMLX_DATA_DIR/model_settings.json" <<EOF
+{
+  "version": 4,
+  "models": {
+    "$MLX_MODEL_3BIT_NAME": {
+      "model_alias": "muse-glimmer-1.5-30b",
+      "is_pinned": true,
+      "is_default": true,
+      "dflash_enabled": $dflash_json,
+      "dflash_draft_model": "$MLX_DRAFT_DIR",
+      "dflash_verify_mode": "adaptive",
+      "temperature": $TEMP,
+      "top_p": 0.95,
+      "top_k": 64,
+      "chat_template_kwargs": {
+        "reasoning_effort": "$EFFORT"
+      }
+    }
+  }
+}
+EOF
+}
+
+build_llama_args() {
+  local model_path
+  model_path="$(resolve_llama_model)"
+  SERVER_ARGS=(
+    -m "$model_path"
+    --alias muse-glimmer-1.5-30b
+    --host "$HOST"
+    --port "$PORT"
+    -ngl 999
+    -fa on
+    -c "$CTX"
+    -np "$SLOTS"
+    -b "$BATCH"
+    -ub "$UBATCH"
+    -ctk "$KV_TYPE"
+    -ctv "$KV_TYPE"
+    --cache-ram "$CACHE_RAM_MB"
+    --jinja
+    --reasoning-effort "$EFFORT"
+    --temp "$TEMP"
+    --top-p 0.95
+    --top-k 64
+  )
+
+  if [[ "$USE_UNIFIED_SWA" -eq 1 ]]; then
+    SERVER_ARGS+=(
+      --kv-unified
+      --kv-unified-per-slot "$CTX_PER_SLOT"
+      --swa-full
+    )
+  fi
+
+  if [[ "$USE_CACHE_DISK" -eq 1 ]]; then
+    mkdir -p "$CACHE_DISK_DIR"
+    SERVER_ARGS+=(
+      --cache-disk "$CACHE_DISK_DIR"
+      --cache-disk-max-size "$CACHE_DISK_MAX_MB"
+    )
+  fi
+
+  if [[ "$USE_VISION" -eq 1 && -f "$MMPROJ" ]]; then
+    SERVER_ARGS+=(--mmproj "$MMPROJ" --image-max-tokens 4096)
+  fi
+
+  if [[ "$USE_DFLASH" -eq 1 && -f "$DRAFTER" ]]; then
+    SERVER_ARGS+=(
+      --model-draft "$DRAFTER"
+      --spec-type draft-dflash
+      --spec-draft-n-max "$DRAFT_N_MAX"
+      --spec-draft-sampling "$DRAFT_SAMPLING"
+      -ngld 999
+    )
+  fi
+
+  if [[ "$MODE" == "lora-ja-en" ]]; then
+    if [[ ! -f "$LORA" ]]; then
+      echo "ERROR: Abliteration LoRA not found: $LORA" >&2
+      exit 1
+    fi
+    SERVER_ARGS+=(--lora "$LORA")
+  elif [[ "$MODE" == "refusal-ablated" ]]; then
+    if [[ ! -f "$CVEC" ]]; then
+      echo "ERROR: Control vector not found: $CVEC" >&2
+      exit 1
+    fi
+    SERVER_ARGS+=(
+      --control-vector-scaled "${CVEC}:${SCALE}"
+      --cvec-mode project
+      --control-vector-layer-range 1 51
+    )
+  fi
+
+  if [[ ${#EXTRA_ARGS[@]} -gt 0 ]]; then
+    SERVER_ARGS+=("${EXTRA_ARGS[@]}")
+  fi
+}
+
+build_omlx_args() {
+  write_omlx_model_settings
+  SERVER_ARGS=(
+    serve
+    --base-path "$OMLX_DATA_DIR"
+    --model-dir "$MLX_MODELS_DIR"
+    --no-hf-cache
+    --host "$HOST"
+    --port "$PORT"
+    --headless
+    --sse-keepalive-mode comment
+    --hot-cache-max-size 8GB
+    --hot-cache-write-through
+    --memory-guard balanced
+  )
+  if [[ "$USE_CACHE_DISK" -eq 1 ]]; then
+    SERVER_ARGS+=(
+      --paged-ssd-cache-dir "$OMLX_CACHE_DIR"
+      --paged-ssd-cache-max-size 16GB
+    )
+  else
+    SERVER_ARGS+=(--no-cache)
+  fi
+  if [[ ${#EXTRA_ARGS[@]} -gt 0 ]]; then
+    SERVER_ARGS+=("${EXTRA_ARGS[@]}")
+  fi
+}
+
+build_muse_args() {
+  SERVER_ARGS=(
+    serve
+    --model "$EXECUTORCH_DIR"
+    --host "$HOST"
+    --port "$PORT"
+    --concurrency "$SLOTS"
+    --prefix-cache-entries 8
+    --prefix-checkpoint-prompt-end every
+  )
+  if [[ "$USE_DFLASH" -eq 1 ]]; then
+    SERVER_ARGS+=(--dflash --dflash-n-draft "$MUSE_DFLASH_N")
+  else
+    SERVER_ARGS+=(--no-dflash)
+  fi
+  if [[ ${#EXTRA_ARGS[@]} -gt 0 ]]; then
+    SERVER_ARGS+=("${EXTRA_ARGS[@]}")
+  fi
+}
+
+check_prereqs() {
+  if [[ "$ENGINE" == "omlx" ]]; then
+    if [[ ! -x "$OMLX_BIN" ]]; then
+      echo "ERROR: omlx binary not found: $OMLX_BIN" >&2
+      exit 1
+    fi
+    if [[ ! -d "$MLX_MODELS_DIR/$MLX_MODEL_3BIT_NAME" ]]; then
+      echo "ERROR: MLX model directory not found: $MLX_MODELS_DIR/$MLX_MODEL_3BIT_NAME" >&2
+      exit 1
+    fi
+  elif [[ "$ENGINE" == "muse" ]]; then
+    if [[ ! -x "$MUSE_BIN" ]]; then
+      echo "ERROR: muse-inference binary not found: $MUSE_BIN" >&2
+      exit 1
+    fi
+    if [[ ! -f "$EXECUTORCH_DIR/model.pte" ]]; then
+      echo "ERROR: ExecuTorch model.pte not found: $EXECUTORCH_DIR/model.pte" >&2
+      exit 1
+    fi
+  elif [[ "$ENGINE" == "llama" ]]; then
+    if [[ ! -x "$LLAMA_BIN" ]]; then
+      echo "ERROR: llama-server binary not found: $LLAMA_BIN" >&2
+      exit 1
+    fi
+    local model_path
+    model_path="$(resolve_llama_model)"
+    if [[ ! -f "$model_path" ]]; then
+      echo "ERROR: Model GGUF not found: $model_path" >&2
+      exit 1
+    fi
+  else
+    echo "ERROR: Unknown engine '$ENGINE' (expected 'llama', 'muse', or 'omlx')" >&2
+    exit 1
+  fi
+}
+
+do_stop() {
+  stop_pidfile "$PROXY_PID_FILE" "stats_proxy"
+  if pid_alive "$PID_FILE"; then
+    stop_pidfile "$PID_FILE" "muse-glimmer-server"
+    rm -f "$META_FILE"
+    echo "Stopped."
+  else
+    rm -f "$PID_FILE" "$META_FILE"
+    echo "muse-glimmer-server is not running."
+  fi
+}
+
+start_proxy() {
+  if [[ "$USE_PROXY" -ne 1 || ! -f "$PROXY_SCRIPT" ]]; then
+    return 0
+  fi
+  stop_pidfile "$PROXY_PID_FILE" "stats_proxy"
+  : > "$PROXY_LOG_FILE"
+  local upstream_model=""
+  if [[ "$ENGINE" == "omlx" ]]; then
+    upstream_model="$MLX_MODEL_3BIT_NAME"
+  elif [[ "$ENGINE" == "muse" ]]; then
+    upstream_model="glimmer_1_5"
+  fi
+  MUSE_ENGINE="$ENGINE" \
+  MUSE_UPSTREAM_HOST="$HOST" \
+  MUSE_UPSTREAM_PORT="$PORT" \
+  MUSE_UPSTREAM_MODEL="$upstream_model" \
+  MUSE_PROXY_HOST="$HOST" \
+  MUSE_PROXY_PORT="$PROXY_PORT" \
+  MUSE_DEFAULT_EFFORT="$EFFORT" \
+  MUSE_DEFAULT_TEMP="$TEMP" \
+  MUSE_TEMP_CHAT_SLIM="$USE_TEMP_SLIM" \
+    nohup python3 "$PROXY_SCRIPT" >> "$PROXY_LOG_FILE" 2>&1 < /dev/null &
+  local ppid=$!
+  echo "$ppid" > "$PROXY_PID_FILE"
+  for _ in $(seq 1 20); do
+    local code
+    code="$(curl -s -o /dev/null -w '%{http_code}' "http://${HOST}:${PROXY_PORT}/proxy-health" 2>/dev/null || echo 000)"
+    if [[ "$code" == "200" ]]; then
+      echo "Proxy ready: http://${HOST}:${PROXY_PORT}/v1 (engine=$ENGINE, temp=$TEMP, temp_slim=$USE_TEMP_SLIM, canon=1)"
+      return 0
+    fi
+    sleep 0.15
+  done
+  echo "WARNING: stats_proxy failed to answer /proxy-health. Check $PROXY_LOG_FILE" >&2
+}
+
+do_start() {
+  check_prereqs
+  if pid_alive "$PID_FILE"; then
+    echo "Already running (PID $(cat "$PID_FILE")). Use 'restart' to change options."
+    if [[ "$USE_PROXY" -eq 1 ]] && ! pid_alive "$PROXY_PID_FILE"; then
+      start_proxy
+    fi
+    exit 0
+  fi
+
+  : > "$LOG_FILE"
+  local pid=""
+  if [[ "$ENGINE" == "omlx" ]]; then
+    build_omlx_args
+    local cvec_env=""
+    if [[ "$MODE" != "stock" ]]; then
+      cvec_env="$CVEC"
+    fi
+    OMLX_HEADLESS=1 \
+    MUSE_CVEC_PATH="$cvec_env" \
+    MUSE_CVEC_SCALE="$SCALE" \
+    MUSE_CVEC_START=1 \
+    MUSE_CVEC_END=51 \
+      nohup "$OMLX_BIN" "${SERVER_ARGS[@]}" >> "$LOG_FILE" 2>&1 < /dev/null &
+    pid=$!
+  elif [[ "$ENGINE" == "muse" ]]; then
+    build_muse_args
+    nohup "$MUSE_BIN" "${SERVER_ARGS[@]}" >> "$LOG_FILE" 2>&1 < /dev/null &
+    pid=$!
+  else
+    build_llama_args
+    LLAMA_DFLASH2_TILE_ADAPTIVE="$TILE_ADAPTIVE" \
+    LLAMA_DFLASH2_GAMMA="$TILE_GAMMA" \
+      nohup "$LLAMA_BIN" "${SERVER_ARGS[@]}" >> "$LOG_FILE" 2>&1 < /dev/null &
+    pid=$!
+  fi
+
+  echo "$pid" > "$PID_FILE"
+  cat > "$META_FILE" <<EOF
+ENGINE=$ENGINE
+QUANT=$QUANT
+MODE=$MODE
+PORT=$PORT
+PROXY_PORT=$PROXY_PORT
+TEMP=$TEMP
+TEMP_SLIM=$USE_TEMP_SLIM
+CTX=$CTX
+CTX_PER_SLOT=$CTX_PER_SLOT
+SLOTS=$SLOTS
+BATCH=$BATCH
+UBATCH=$UBATCH
+KV_TYPE=$KV_TYPE
+DRAFT_N_MAX=$DRAFT_N_MAX
+DRAFT_SAMPLING=$DRAFT_SAMPLING
+TILE_ADAPTIVE=$TILE_ADAPTIVE
+TILE_GAMMA=$TILE_GAMMA
+UNIFIED_SWA=$USE_UNIFIED_SWA
+CACHE_DISK=$USE_CACHE_DISK
+EFFORT=$EFFORT
+SCALE=$SCALE
+VISION=$USE_VISION
+DFLASH=$USE_DFLASH
+PROXY=$USE_PROXY
+EOF
+
+  echo "Starting muse-glimmer-server (PID $pid, engine=$ENGINE, quant=$QUANT, mode=$MODE, temp=$TEMP, effort=$EFFORT, temp_slim=$USE_TEMP_SLIM)..."
+  for _ in $(seq 1 240); do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      echo "ERROR: backend exited prematurely. Recent log:" >&2
+      tail -n 40 "$LOG_FILE" >&2
+      rm -f "$PID_FILE" "$META_FILE"
+      exit 1
+    fi
+    local code
+    if [[ "$ENGINE" == "muse" ]]; then
+      code="$(curl -s -o /dev/null -w '%{http_code}' "http://${HOST}:${PORT}/v1/models" 2>/dev/null || echo 000)"
+    else
+      code="$(curl -s -o /dev/null -w '%{http_code}' "http://${HOST}:${PORT}/health" 2>/dev/null || echo 000)"
+    fi
+    if [[ "$code" == "200" ]]; then
+      echo "Ready: http://${HOST}:${PORT}/v1 (engine: $ENGINE, quant: $QUANT, mode: $MODE)"
+      start_proxy
+      return 0
+    fi
+    sleep 0.5
+  done
+  echo "ERROR: Timed out waiting for /health. Check logs: $LOG_FILE" >&2
+  exit 1
+}
+
+do_status() {
+  if ! pid_alive "$PID_FILE"; then
+    echo "Status: stopped"
+    return 1
+  fi
+  local pid rss_kb rss_gb
+  pid="$(cat "$PID_FILE")"
+  rss_kb="$(ps -o rss= -p "$pid" 2>/dev/null | tr -d ' ' || echo 0)"
+  rss_gb="$(awk -v kb="${rss_kb:-0}" 'BEGIN { printf "%.2f GB", kb/1048576 }')"
+  echo "Status: running (PID $pid, RSS $rss_gb)"
+  if [[ -f "$META_FILE" ]]; then
+    cat "$META_FILE"
+    # shellcheck disable=SC1090
+    source "$META_FILE"
+  fi
+  local health
+  if [[ "${ENGINE:-llama}" == "muse" ]]; then
+    health="$(curl -s "http://${HOST}:${PORT}/v1/models" 2>/dev/null || echo "unreachable")"
+    echo "Health (http://${HOST}:${PORT}/v1/models): $health"
+  else
+    health="$(curl -s "http://${HOST}:${PORT}/health" 2>/dev/null || echo "unreachable")"
+    echo "Health (http://${HOST}:${PORT}/health): $health"
+  fi
+  if pid_alive "$PROXY_PID_FILE"; then
+    echo "Proxy: running (PID $(cat "$PROXY_PID_FILE"), http://${HOST}:${PROXY_PORT}/v1)"
+  else
+    echo "Proxy: stopped"
+  fi
+  if [[ "${ENGINE:-llama}" == "omlx" && -d "$OMLX_CACHE_DIR" ]]; then
+    echo "SSD prefix cache: $OMLX_CACHE_DIR ($(du -sh "$OMLX_CACHE_DIR" 2>/dev/null | awk '{print $1}'))"
+  elif [[ -d "$CACHE_DISK_DIR" ]]; then
+    echo "Disk prompt cache: $CACHE_DISK_DIR ($(du -sh "$CACHE_DISK_DIR" 2>/dev/null | awk '{print $1}'))"
+  fi
+  if command -v pmset >/dev/null 2>&1; then
+    local psrc pmode
+    psrc="$(pmset -g batt 2>/dev/null | head -n 1 || true)"
+    pmode="$(pmset -g 2>/dev/null | awk '/^[[:space:]]*powermode/{print $2; exit}' || true)"
+    if [[ "$pmode" == "1" ]]; then
+      echo "Power: $psrc | powermode=1 (WARNING: Low Power Mode throttles M2 Max GPU by ~2.5x!)"
+    elif [[ -n "$pmode" ]]; then
+      echo "Power: $psrc | powermode=$pmode"
+    fi
+  fi
+}
+
+do_top() {
+  if [[ -f "$META_FILE" ]]; then
+    # shellcheck disable=SC1090
+    source "$META_FILE"
+  fi
+  if [[ "${ENGINE:-llama}" == "omlx" ]]; then
+    tail -n 40 -f "$PROXY_LOG_FILE" "$LOG_FILE"
+    return 0
+  fi
+  python3 - "$HOST" "$PORT" "$LOG_FILE" <<'PY'
+import json, os, sys, time, urllib.request
+host, port, log_file = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+try:
+    while True:
+        os.system("clear")
+        print(f"Muse Glimmer 1.5 30B Monitor  (http://{host}:{port})  [Ctrl-C to exit]\n")
+        try:
+            with urllib.request.urlopen(f"http://{host}:{port}/slots", timeout=2) as r:
+                slots = json.loads(r.read())
+            for s in slots:
+                sid = s.get("id")
+                busy = "BUSY" if s.get("is_processing") else "IDLE"
+                nctx = s.get("n_ctx", 0)
+                ptot = s.get("n_prompt_tokens", 0)
+                pproc = s.get("n_prompt_tokens_processed", 0)
+                pcache = s.get("n_prompt_tokens_cache", 0)
+                print(f"  Slot {sid} [{busy:4s}] ctx={nctx} | prompt={pproc}/{ptot} (cache={pcache})")
+        except Exception as e:
+            print(f"  /slots error: {e}")
+        print("\nRecent timings:")
+        try:
+            with open(log_file, "r", errors="replace") as f:
+                lines = [l.rstrip() for l in f if "print_timing" in l or "draft acceptance" in l]
+            for l in lines[-12:]:
+                print(" ", l)
+        except Exception:
+            pass
+        time.sleep(1.0)
+except KeyboardInterrupt:
+    pass
+PY
+}
+
+case "$CMD" in
+  start)
+    do_start
+    ;;
+  stop)
+    do_stop
+    ;;
+  restart)
+    do_stop
+    do_start
+    ;;
+  status)
+    do_status
+    ;;
+  logs)
+    if [[ " ${EXTRA_ARGS[*]:-} " == *" -f "* ]]; then
+      tail -n 60 -f "$LOG_FILE"
+    else
+      echo "=== server.log ==="
+      tail -n 40 "$LOG_FILE" 2>/dev/null || true
+      echo "=== proxy.log ==="
+      tail -n 20 "$PROXY_LOG_FILE" 2>/dev/null || true
+    fi
+    ;;
+  top)
+    do_top
+    ;;
+  run)
+    check_prereqs
+    if [[ "$ENGINE" == "omlx" ]]; then
+      build_omlx_args
+      cvec_env=""
+      [[ "$MODE" != "stock" ]] && cvec_env="$CVEC"
+      exec env OMLX_HEADLESS=1 MUSE_CVEC_PATH="$cvec_env" MUSE_CVEC_SCALE="$SCALE" MUSE_CVEC_START=1 MUSE_CVEC_END=51 "$OMLX_BIN" "${SERVER_ARGS[@]}"
+    elif [[ "$ENGINE" == "muse" ]]; then
+      build_muse_args
+      exec "$MUSE_BIN" "${SERVER_ARGS[@]}"
+    else
+      build_llama_args
+      exec env LLAMA_DFLASH2_TILE_ADAPTIVE="$TILE_ADAPTIVE" LLAMA_DFLASH2_GAMMA="$TILE_GAMMA" "$LLAMA_BIN" "${SERVER_ARGS[@]}"
+    fi
+    ;;
+  *)
+    usage
+    exit 1
+    ;;
+esac
