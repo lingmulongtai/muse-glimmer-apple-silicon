@@ -71,10 +71,15 @@ _TEMP_CHAT_ENV_RE = (
 _SLIM_TEMP_CHAT_SYSTEM = (
     "You are a fast, direct, accurate local AI assistant in a private temporary chat.\n"
     "- Respond in concise, direct Japanese (skip filler) unless the user asks for another language.\n"
+    "- You have local tools including terminal execution (`bash`), file tools (`read`, `write`, `edit`, `glob`, `grep`), and web lookup (`websearch`, `webfetch`). Use `bash` directly whenever running commands, scripts, or local CLI tools helps answer the request.\n"
     "- When recommending or researching products, tools, or articles, include clickable links.\n"
-    "- Use `websearch` / `webfetch` only when fresh external information is needed."
+    "- Privacy: this is a temporary chat — never write to persistent memory or search past transcripts."
 )
-_SLIM_KEEP_TOOL_NAMES = {"websearch", "webfetch", "web_search", "web_fetch"}
+_SLIM_DROP_TOOL_PREFIXES = ("t3-code-", "t3-code_", "t3u-")
+_ENV_LINE_RE = re.compile(
+    r"^(?:Working directory|Workspace root folder|Platform|Is directory a git repo)\s*:[^\n]*$",
+    re.IGNORECASE | re.MULTILINE,
+)
 
 # Serialization gate so background title-gen never steals GPU from active main requests
 _MAIN_COND = threading.Condition()
@@ -261,16 +266,26 @@ def maybe_slim_temp_chat(payload: dict) -> bool:
     if _TEMP_CHAT_ENV_RE is None or len(combined_sys) < 4000 or not _TEMP_CHAT_ENV_RE.search(combined_sys):
         return False
 
-    # Keep only the first system message with slim instructions; drop extra system chunks
+    # Keep only the first system message with slim instructions + workspace metadata; drop extra system chunks
+    env_lines = [m.group(0).strip() for m in _ENV_LINE_RE.finditer(combined_sys)]
+    slim_sys = _SLIM_TEMP_CHAT_SYSTEM
+    if env_lines:
+        seen_env = list(dict.fromkeys(env_lines))
+        slim_sys = slim_sys + "\n\nEnvironment:\n" + "\n".join(seen_env)
     first_idx = sys_indices[0]
-    messages[first_idx] = {"role": "system", "content": _SLIM_TEMP_CHAT_SYSTEM}
+    messages[first_idx] = {"role": "system", "content": slim_sys}
     for idx in reversed(sys_indices[1:]):
         messages.pop(idx)
 
-    # Keep only lightweight web lookup tools (if present) so general Q&A + search still work
+    # Keep all core built-in tools (bash, read, write, edit, glob, grep, websearch, webfetch, etc.)
+    # and strip only heavy ephemeral MCP server tools (t3-code-*, t3u-*) that bloat prefill.
     tools = payload.get("tools")
     if isinstance(tools, list) and tools:
-        kept = [t for t in tools if _get_tool_name(t).lower() in _SLIM_KEEP_TOOL_NAMES]
+        kept = [
+            t
+            for t in tools
+            if not _get_tool_name(t).lower().startswith(_SLIM_DROP_TOOL_PREFIXES)
+        ]
         if kept:
             payload["tools"] = kept
         else:
@@ -455,25 +470,37 @@ def restore_prefixes_in_response(obj: dict, canon_to_orig: dict[str, str]) -> No
 
 
 class _BoundedStreamReplacer:
-    """Streaming boundary-safe text replacer with bounded tail buffering."""
+    """Streaming boundary-safe text replacer with prefix-aware tail buffering.
+
+    Only holds trailing characters that could actually be the start (or middle) of a
+    canonicalized prefix key (e.g. `t3-code`, `t3u-...`), so ordinary tool names like
+    `bash` and normal JSON arguments stream through immediately with zero buffering.
+    """
 
     def __init__(self, canon_to_orig: dict[str, str], restore_re):
         self.canon_to_orig = canon_to_orig
         self.restore_re = restore_re
-        self.tail_keep = max((len(k) for k in canon_to_orig), default=0) + 2
+        self.keys = sorted(canon_to_orig.keys(), key=len, reverse=True)
+        self.max_key_len = max((len(k) for k in self.keys), default=0)
         self.buf = ""
+
+    def _safe_cut(self, text: str) -> int:
+        if not self.keys or not text:
+            return len(text)
+        max_check = min(len(text), self.max_key_len + 1)
+        for keep in range(max_check, 0, -1):
+            tail = text[-keep:]
+            if any(k.startswith(tail) for k in self.keys):
+                return len(text) - keep
+            if tail in self.canon_to_orig:
+                return len(text) - keep
+        return len(text)
 
     def feed(self, piece: str) -> str:
         if not piece:
             return ""
         self.buf += piece
-        if len(self.buf) <= self.tail_keep:
-            return ""
-        cut = len(self.buf) - self.tail_keep
-        while cut > 0 and (self.buf[cut - 1].isalnum() or self.buf[cut - 1] in "_-"):
-            if len(self.buf) - cut >= self.tail_keep * 2:
-                break
-            cut -= 1
+        cut = self._safe_cut(self.buf)
         if cut <= 0:
             return ""
         safe = self.buf[:cut]
@@ -573,10 +600,13 @@ class StreamToolRestorer:
             args_piece = fn.get("arguments")
 
             if isinstance(name_piece, str) and name_piece:
-                nr = self.name_replacers.setdefault(idx, _BoundedStreamReplacer(self.canon_to_orig, self.restore_re))
-                out_name = nr.feed(name_piece)
-                if isinstance(args_piece, str) and args_piece != "":
-                    out_name += nr.flush()
+                if has_id_or_type and not any(k.startswith(name_piece) and k != name_piece for k in self.canon_to_orig):
+                    out_name = restore_prefixes_in_text(name_piece, self.canon_to_orig, self.restore_re)
+                else:
+                    nr = self.name_replacers.setdefault(idx, _BoundedStreamReplacer(self.canon_to_orig, self.restore_re))
+                    out_name = nr.feed(name_piece)
+                    if isinstance(args_piece, str) and args_piece != "":
+                        out_name += nr.flush()
                 if out_name != name_piece:
                     modified = True
                 if out_name:
@@ -596,6 +626,8 @@ class StreamToolRestorer:
                     modified = True
                 if out_args:
                     fn["arguments"] = out_args
+                elif has_id_or_type:
+                    fn["arguments"] = ""
                 else:
                     del fn["arguments"]
 

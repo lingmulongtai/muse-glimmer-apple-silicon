@@ -125,22 +125,82 @@ class TestStatsProxy(unittest.TestCase):
         self.assertFalse(sp.maybe_slim_temp_chat(normal))
         self.assertEqual(len(normal["tools"]), 1)
 
-        # Actual scratch/temp-chats workspace IS slimmed, preserving websearch only
+        # Actual scratch/temp-chats workspace IS slimmed, preserving built-in tools (bash, read, websearch)
+        # while dropping heavy ephemeral MCP tools (t3-code-*, t3u-*)
         temp = {
             "messages": [
                 {
                     "role": "system",
-                    "content": big_boilerplate + "\nWorking directory: /scratch/my-temp-chats/session-1\n",
+                    "content": big_boilerplate + "\nWorking directory: /scratch/my-temp-chats/session-1\nPlatform: darwin\n",
                 },
                 {"role": "user", "content": "hi"},
             ],
             "tools": [
-                {"type": "function", "function": {"name": "edit_file"}},
+                {"type": "function", "function": {"name": "bash"}},
+                {"type": "function", "function": {"name": "read"}},
                 {"type": "function", "function": {"name": "websearch"}},
+                {"type": "function", "function": {"name": "t3-code-0123456789abcdef_status"}},
+                {"type": "function", "function": {"name": "t3u-deadbeef-cua-driver_click"}},
             ],
         }
         self.assertTrue(sp.maybe_slim_temp_chat(temp))
-        self.assertEqual([t["function"]["name"] for t in temp["tools"]], ["websearch"])
+        self.assertEqual([t["function"]["name"] for t in temp["tools"]], ["bash", "read", "websearch"])
+        self.assertIn("Working directory: /scratch/my-temp-chats/session-1", temp["messages"][0]["content"])
+
+    def test_streaming_tool_restorer_preserves_short_builtin_first_chunk(self):
+        mapping = {
+            "t3-code": "t3-code-aaaa1111bbbb2222",
+            "t3u-cua-driver": "t3u-99887766-cua-driver",
+        }
+        restorer = sp.StreamToolRestorer(mapping)
+        # Initial SSE chunk for `bash` must keep function.name AND function.arguments immediately
+        c1, _ = restorer.process_chunk(
+            {
+                "id": "x",
+                "created": 1,
+                "model": "m",
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [
+                                {"index": 0, "id": "call_bash", "type": "function", "function": {"name": "bash", "arguments": "{"}}
+                            ]
+                        },
+                        "finish_reason": None,
+                    }
+                ],
+            }
+        )
+        self.assertEqual(len(c1), 1)
+        tc0 = c1[0]["choices"][0]["delta"]["tool_calls"][0]
+        self.assertEqual(tc0["id"], "call_bash")
+        self.assertEqual(tc0["function"]["name"], "bash")
+        self.assertEqual(tc0["function"]["arguments"], "{")
+
+        # Even with empty initial arguments string, function.name must stay on chunk 1
+        restorer2 = sp.StreamToolRestorer(mapping)
+        c2, _ = restorer2.process_chunk(
+            {
+                "id": "x",
+                "created": 1,
+                "model": "m",
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [
+                                {"index": 0, "id": "call_bash2", "type": "function", "function": {"name": "bash", "arguments": ""}}
+                            ]
+                        },
+                        "finish_reason": None,
+                    }
+                ],
+            }
+        )
+        tc2 = c2[0]["choices"][0]["delta"]["tool_calls"][0]
+        self.assertEqual(tc2["function"]["name"], "bash")
+        self.assertEqual(tc2["function"]["arguments"], "")
 
     def test_bg_utility_detection_and_stats_format(self):
         bg = {
