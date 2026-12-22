@@ -1,0 +1,862 @@
+diff --git a/common/arg.cpp b/common/arg.cpp
+index cca9dc7..a142b79 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -3121,6 +3121,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.control_vector_layer_end = std::stoi(end);
+         }
+     ));
++    add_opt(common_arg(
++        {"--cvec-mode"}, "MODE",
++        "how the control vector is applied per layer: add (h <- h + d) or project (h <- h - s (h . v) v)\n"
++        "note: project removes the component along the unit direction; add is the stock llama.cpp semantics",
++        [](common_params & params, const std::string & value) {
++            if (value == "add") {
++                params.control_vector_mode = LLAMA_CVEC_MODE_ADD;
++            } else if (value == "project") {
++                params.control_vector_mode = LLAMA_CVEC_MODE_PROJECT;
++            } else {
++                throw std::invalid_argument("cvec-mode must be 'add' or 'project'");
++            }
++        }
++    ));
+     add_opt(common_arg(
+         {"-a", "--alias"}, "STRING",
+         "set model name aliases, comma-separated (to be used by API)",
+diff --git a/common/common.cpp b/common/common.cpp
+index 0579b41..578b8ba 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -1974,7 +1974,8 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
+                 cvec.data.size(),
+                 cvec.n_embd,
+                 params.control_vector_layer_start,
+-                params.control_vector_layer_end);
++                params.control_vector_layer_end,
++                params.control_vector_mode);
+         if (err) {
+             return res;
+         }
+diff --git a/common/common.h b/common/common.h
+index aa1eeb2..2a306f0 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -572,6 +572,7 @@ struct common_params {
+     int32_t verbosity                  = 3;  // LOG_LEVEL_INFO
+     int32_t control_vector_layer_start = -1; // layer range for control vector
+     int32_t control_vector_layer_end   = -1; // layer range for control vector
++    int32_t control_vector_mode        = LLAMA_CVEC_MODE_ADD; // add or project
+     bool    offline                    = false;
+ 
+     int32_t ppl_stride      = 0;     // stride for perplexity calculations. If left at 0, the pre-existing approach will be used.
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 478a4bc..36e7a95 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -203,6 +203,8 @@ struct common_speculative_impl {
+ 
+     common_speculative_impl(common_speculative_type type, uint32_t n_seq, int32_t n_max) : type(type), n_seq(n_seq), n_max(n_max) {}
+ 
++    virtual int32_t get_swa_bound() const { return 0; }
++
+     virtual ~common_speculative_impl() = default;
+ 
+     virtual void begin(llama_seq_id seq_id, const llama_tokens & prompt) = 0;
+@@ -1085,9 +1087,8 @@ protected:
+         const int32_t n_swa_dft = llama_model_n_swa(model_dft);
+ 
+         {
+-            const bool is_swa_bounded = n_swa_dft > 1 && llama_model_meta_val_str(model_dft, "dflash.hyper_connection.count", nullptr, 0) >= 0;
++            const bool is_swa_bounded = n_swa_dft > 1 && llama_model_n_layer(model_dft) == llama_model_n_layer_swa(model_dft);
+             if (is_swa_bounded) {
+-                GGML_ASSERT(llama_model_n_layer(model_dft) == llama_model_n_layer_swa(model_dft));
+                 swa_bound = n_swa_dft - 1 + (int32_t) llama_n_rs_seq(ctx_tgt);
+             }
+         }
+@@ -1174,6 +1175,8 @@ protected:
+     virtual void store_context_features(llama_seq_id /*seq_id*/, int32_t /*n_chunk*/) {}
+ 
+ public:
++    int32_t get_swa_bound() const override { return swa_bound; }
++
+     ~common_speculative_impl_draft_dflash() override {
+         auto * ctx_dft = this->params.ctx_dft;
+         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) backend_chains.size(); ++seq_id) {
+@@ -1263,7 +1266,7 @@ public:
+                         (int64_t) pos_max - (int64_t) batch_in.tokens[i_batch_beg[seq_id] + start_offset - 1].pos[0] < swa_bound) {
+                     --start_offset;
+                 }
+-                if (start_offset > 0) {
++                if (start_offset < n_rows) {
+                     const llama_pos p_first = batch_in.tokens[i_batch_beg[seq_id] + start_offset].pos[0];
+                     const llama_pos p_last  = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
+                     if (p_last >= 0 && p_first != p_last + 1) {
+@@ -1692,6 +1695,17 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+     std::vector<std::mt19937> dflash2_rng;
+     std::vector<int64_t>      dflash2_seed;
+ 
++    // Metal 8-row MMA tile-aware adaptive draft sizing (LLAMA_DFLASH2_TILE_ADAPTIVE):
++    //   0 = disabled (fixed params.n_max)
++    //   1 = 3-regime {0, 7, 15} (M=1 mat-vec, M=8 1-tile MMA, M=16 2-tile MMA)
++    //   2 = 2-regime {7, 15}    (M=8 1-tile MMA vs M=16 2-tile MMA)
++    int   tile_adaptive = 0;
++    float tile_t0       = 56.8f;  // ms: draft + M=1 verify
++    float tile_t7       = 94.7f;  // ms: draft + M=8 verify (1 MMA tile)
++    float tile_t15      = 143.3f; // ms: draft + M=16 verify (2 MMA tiles)
++    float tile_gamma    = 0.85f;  // confidence calibration exponent on per-step acceptance
++    float tile_alpha    = 0.95f;  // base agreement ceiling
++
+     common_speculative_impl_draft_dflash2(const common_params_speculative & params, uint32_t n_seq)
+         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2)
+     {
+@@ -1699,6 +1713,20 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+         dflash2_rng.resize(n_seq);
+         dflash2_seed.assign(n_seq, -1);
+ 
++        if (const char * v = getenv("LLAMA_DFLASH2_TILE_ADAPTIVE")) {
++            tile_adaptive = std::atoi(v);
++        }
++        if (const char * v = getenv("LLAMA_DFLASH2_T0"))    { tile_t0    = std::strtof(v, nullptr); }
++        if (const char * v = getenv("LLAMA_DFLASH2_T7"))    { tile_t7    = std::strtof(v, nullptr); }
++        if (const char * v = getenv("LLAMA_DFLASH2_T15"))   { tile_t15   = std::strtof(v, nullptr); }
++        if (const char * v = getenv("LLAMA_DFLASH2_GAMMA")) { tile_gamma = std::strtof(v, nullptr); }
++        if (const char * v = getenv("LLAMA_DFLASH2_ALPHA")) { tile_alpha = std::strtof(v, nullptr); }
++
++        if (tile_adaptive > 0) {
++            LOG_INF("%s: tile-aware adaptive drafting enabled (mode=%d, T0=%.1f, T7=%.1f, T15=%.1f, alpha=%.2f, gamma=%.2f)\n",
++                    __func__, tile_adaptive, tile_t0, tile_t7, tile_t15, tile_alpha, tile_gamma);
++        }
++
+         // DFlash2 reads its selector lattice from h_nextn and never consumes raw logits
+         init({
+             /* .n_draft_max      = */ block_size - 1,
+@@ -1785,6 +1813,10 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+ 
+             std::vector<float>   probs;
+             std::vector<int32_t> sorted_idx;
++            std::vector<float>   step_conf;
++            if (tile_adaptive > 0) {
++                step_conf.reserve(n_block_tokens - 1);
++            }
+ 
+             int32_t predecessor = 0;
+             for (int32_t i = 1; i < n_block_tokens; ++i) {
+@@ -1794,7 +1826,8 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+ 
+                 predecessor = (int32_t) std::distance(scores,
+                         std::max_element(scores, scores + top_k));
+-                if (params.p_min > 0.0f || sample) {
++                float p_max = 1.0f;
++                if (params.p_min > 0.0f || sample || tile_adaptive > 0) {
+                     // softmax(scores / temp) at the argmax, i.e. 1 / sum(exp((s_k - s_max) / temp))
+                     probs.resize(top_k);
+                     float sum = 0.0f;
+@@ -1802,7 +1835,8 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+                         probs[k] = std::exp((scores[k] - scores[predecessor]) / temp);
+                         sum += probs[k];
+                     }
+-                    if (1.0f / sum < params.p_min) {
++                    p_max = 1.0f / sum;
++                    if (p_max < params.p_min) {
+                         break;
+                     }
+                     for (int32_t k = 0; k < top_k; ++k) {
+@@ -1833,9 +1867,50 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+                         q.push_back({ (llama_token) row[k], scores[k], probs[k] });
+                     }
+                 }
++                if (tile_adaptive > 0) {
++                    // Track sharpness/confidence at this step (p_max in greedy or probabilistic mode)
++                    step_conf.push_back(p_max);
++                }
+                 result.push_back((llama_token) row[predecessor]);
+             }
+ 
++            // Tile-aware dynamic truncation to exact Metal MMA tile boundaries: {0, 7, 15} (M = 1, 8, 16)
++            if (tile_adaptive > 0 && !result.empty()) {
++                const int32_t n_avail = (int32_t) result.size();
++                const int32_t n1 = std::min<int32_t>(7, n_avail);
++                const int32_t n2 = n_avail;
++
++                float surv = 1.0f;
++                float e7   = 1.0f;
++                float e15  = 1.0f;
++                for (int32_t j = 0; j < n2; ++j) {
++                    const float a_j = std::min(0.99f, tile_alpha * std::pow(std::max(step_conf[j], 1e-4f), tile_gamma));
++                    surv *= a_j;
++                    if (j < n1) {
++                        e7 += surv;
++                    }
++                    e15 += surv;
++                }
++
++                const float rate0  = (tile_adaptive == 1) ? (1.0f / tile_t0) : -1.0f;
++                const float rate7  = e7 / tile_t7;
++                const float rate15 = (n2 > 7) ? (e15 / tile_t15) : -1.0f;
++
++                int32_t chosen = n1;
++                if (rate0 > rate7 && rate0 >= rate15) {
++                    chosen = 0;
++                } else if (rate15 > rate7) {
++                    chosen = n2;
++                }
++
++                if (chosen < n_avail) {
++                    result.resize(chosen);
++                    if (sample) {
++                        dp.result_q->resize(chosen);
++                    }
++                }
++            }
++
+             if (result.size() < (size_t) params.n_min) {
+                 result.clear();
+                 if (sample) {
+@@ -3130,6 +3205,23 @@ int32_t common_speculative_n_max(const common_speculative * spec) {
+     return n_max;
+ }
+ 
++int32_t common_speculative_swa_bound(const common_speculative * spec) {
++    if (spec == nullptr || spec->impls.empty()) {
++        return 0;
++    }
++
++    int32_t bound = 0;
++    for (const auto & impl : spec->impls) {
++        const int32_t b = impl->get_swa_bound();
++        if (b <= 0) {
++            return 0;
++        }
++        bound = std::max(bound, b);
++    }
++
++    return bound;
++}
++
+ std::vector<double> common_speculative_synth_rates_resolve(const common_params_speculative * spec, int32_t n_max) {
+     const bool has_length = spec->synth_len != -1.0;
+     const bool has_rates  = !spec->synth_rates.empty();
+diff --git a/common/speculative.h b/common/speculative.h
+index 949114f..8d80d15 100644
+--- a/common/speculative.h
++++ b/common/speculative.h
+@@ -29,6 +29,9 @@ int32_t common_speculative_n_max(const common_params_speculative * spec);
+ // return the max number of draft tokens from the initialized implementations
+ int32_t common_speculative_n_max(const common_speculative * spec);
+ 
++// return the draft SWA bound (> 0 when all draft layers are pure SWA and earlier prefill chunks can be skipped)
++int32_t common_speculative_swa_bound(const common_speculative * spec);
++
+ // validate and resolve the unconditional synthetic acceptance rates
+ std::vector<double> common_speculative_synth_rates_resolve(const common_params_speculative * spec, int32_t n_max);
+ 
+diff --git a/ggml/src/ggml-metal/ggml-metal-common.cpp b/ggml/src/ggml-metal/ggml-metal-common.cpp
+index 6c6237a..9d7c970 100644
+--- a/ggml/src/ggml-metal/ggml-metal-common.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-common.cpp
+@@ -62,6 +62,9 @@ enum ggml_metal_mma_kind ggml_metal_mul_mv_mma_kind(enum ggml_type type, int rt)
+     if (type == GGML_TYPE_Q4_0 || (type == GGML_TYPE_Q8_0 && rt == 1) || type == GGML_TYPE_F8_E4M3) {
+         return GGML_METAL_MMA_KIND_BLK;
+     }
++    if (type == GGML_TYPE_Q4_K) {
++        return GGML_METAL_MMA_KIND_Q4_K;
++    }
+     return type == GGML_TYPE_Q5_K ? GGML_METAL_MMA_KIND_Q5_K : GGML_METAL_MMA_KIND_GEN;
+ }
+ 
+@@ -112,7 +115,11 @@ int64_t ggml_metal_mul_mv_mma_k_step(enum ggml_type type, int rt) {
+     if (type == GGML_TYPE_F8_E4M3) {
+         return 32;
+     }
+-    return ggml_metal_mul_mv_mma_kind(type, rt) == GGML_METAL_MMA_KIND_BLK ? ggml_blck_size(type) : GGML_METAL_MMA_K_CHUNK;
++    const enum ggml_metal_mma_kind kind = ggml_metal_mul_mv_mma_kind(type, rt);
++    if (kind == GGML_METAL_MMA_KIND_BLK) {
++        return ggml_blck_size(type);
++    }
++    return GGML_METAL_MMA_K_CHUNK;
+ }
+ 
+ static bool ggml_metal_op_mul_mat_mma_type_supported(const struct ggml_tensor * op) {
+diff --git a/ggml/src/ggml-metal/ggml-metal-common.h b/ggml/src/ggml-metal/ggml-metal-common.h
+index c86d92b..957ee61 100644
+--- a/ggml/src/ggml-metal/ggml-metal-common.h
++++ b/ggml/src/ggml-metal/ggml-metal-common.h
+@@ -58,8 +58,8 @@ bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_sim
+ bool ggml_metal_op_mul_mat_use_mma    (const struct ggml_tensor * op);
+ bool ggml_metal_op_mul_mat_may_use_mma(const struct ggml_tensor * op); // graph structure only
+ 
+-// the few-row MMA kernel for a src0 type and rt src1 tiles: per 32-weight block (q4_0, q8_0 with one tile), q5_K, or the generic 64-weight chunk kernel
+-enum ggml_metal_mma_kind { GGML_METAL_MMA_KIND_BLK, GGML_METAL_MMA_KIND_Q5_K, GGML_METAL_MMA_KIND_GEN };
++// the few-row MMA kernel for a src0 type and rt src1 tiles: per 32-weight block (q4_0, q8_0 with one tile), q4_K, q5_K, or the generic 64-weight chunk kernel
++enum ggml_metal_mma_kind { GGML_METAL_MMA_KIND_BLK, GGML_METAL_MMA_KIND_Q4_K, GGML_METAL_MMA_KIND_Q5_K, GGML_METAL_MMA_KIND_GEN };
+ enum ggml_metal_mma_kind ggml_metal_mul_mv_mma_kind(enum ggml_type type, int rt);
+ 
+ // the src1 tiles of the few-row MMA kernels for mat-mul op: one 8-row tile, or two above 8 rows
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index 23dc505..ceed0a2 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -914,7 +914,7 @@ static size_t ggml_metal_mul_mv_mma_smem(int nsg, int nt, int rt, bool lut256) {
+ 
+ // fewer src0 rows need more simdgroups per threadgroup (a finer K split) to fill the GPU.
+ // the tiles become narrower when the K-slice reduction buffer is too large or when too few threadgroups fill the GPU.
+-static ggml_metal_mma_tiling ggml_metal_op_mul_mat_mma_tiling(const ggml_tensor * op) {
++static ggml_metal_mma_tiling ggml_metal_op_mul_mat_mma_tiling(const ggml_tensor * op, int gpu_family) {
+     const ggml_type type = op->src[0]->type;
+     const int64_t   ne00 = op->src[0]->ne[0];
+     const int64_t   ne01 = op->src[0]->ne[1];
+@@ -930,18 +930,27 @@ static ggml_metal_mma_tiling ggml_metal_op_mul_mat_mma_tiling(const ggml_tensor
+     } else if (ne01 <= GGML_METAL_MMA_MANY_ROWS) {
+         nsg = GGML_METAL_MMA_NSG_MID_ROWS;
+     }
++
++    int nt_cap = GGML_METAL_MMA_NT_MAX;
++    // Apple8 (M2 family) static register file: Q4_K half8x8 MMA runs fastest at nsg=4,
++    // and capping nt=2 at rt=2 avoids register spills.
++    if (gpu_family <= 8 && type == GGML_TYPE_Q4_K && ne01 > GGML_METAL_MMA_FEW_ROWS) {
++        nsg    = 4;
++        nt_cap = (res.rt == 1) ? 4 : 2;
++    }
+     res.nsg = ggml_metal_halve_to_limit(nsg, n_steps);
+ 
+     const int64_t nt_smem   = GGML_METAL_MMA_SMEM_MAX/(int64_t) ggml_metal_mul_mv_mma_smem(res.nsg, 1, res.rt, op->src[0]->type == GGML_TYPE_F8_E4M3);
+     const int64_t nt_rows   = ne01/(GGML_METAL_MIN_THREADGROUPS*GGML_METAL_MMA_TILE);
+-    res.nt = ggml_metal_halve_to_limit(GGML_METAL_MMA_NT_MAX, std::min(nt_smem, nt_rows));
++    res.nt = ggml_metal_halve_to_limit(nt_cap, std::min(nt_smem, nt_rows));
+ 
+     return res;
+ }
+ 
+ // the pipeline for the tiling, with fewer simdgroups when the device cannot run that many threads
+ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma_auto(ggml_metal_library_t lib, const ggml_tensor * op, bool add) {
+-    ggml_metal_mma_tiling tiling = ggml_metal_op_mul_mat_mma_tiling(op);
++    const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ggml_metal_library_get_device(lib));
++    ggml_metal_mma_tiling tiling = ggml_metal_op_mul_mat_mma_tiling(op, props_dev->gpu_family);
+ 
+     auto pipeline = ggml_metal_library_get_pipeline_mul_mv_mma(lib, op, tiling.nsg, tiling.nt, tiling.rt, add);
+     while (tiling.nsg > 1 && ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) < tiling.nsg*32) {
+diff --git a/ggml/src/ggml-metal/ggml-metal-tuning.cpp b/ggml/src/ggml-metal/ggml-metal-tuning.cpp
+index 0fe5027..99db98e 100644
+--- a/ggml/src/ggml-metal/ggml-metal-tuning.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-tuning.cpp
+@@ -281,9 +281,12 @@ constexpr fa_vec_entry_t fa_vec_tuned_table[] = {
+     { { 8, GGML_TYPE_F16, 64, 64, 3, 2 }, { 1, 2 } },
+     { { 8, GGML_TYPE_F16, 64, 64, 3, 3 }, { 2, 4 } },
+     { { 8, GGML_TYPE_F16, 64, 64, 3, 4 }, { 1, 2 } },
++    { { 8, GGML_TYPE_F16, 128, 128, 1, 4 }, { 4, 4 } },
+     { { 8, GGML_TYPE_F16, 128, 128, 2, 2 }, { 1, 4 } },
++    { { 8, GGML_TYPE_F16, 128, 128, 2, 4 }, { 4, 4 } },
+     { { 8, GGML_TYPE_F16, 128, 128, 3, 2 }, { 1, 4 } },
+     { { 8, GGML_TYPE_F16, 128, 128, 3, 3 }, { 2, 4 } },
++    { { 8, GGML_TYPE_F16, 128, 128, 3, 4 }, { 4, 4 } },
+     { { 8, GGML_TYPE_F16, 192, 128, 1, 0 }, { 1, 4 } },
+     { { 8, GGML_TYPE_F16, 192, 128, 1, 1 }, { 1, 4 } },
+     { { 8, GGML_TYPE_F16, 192, 128, 1, 2 }, { 1, 4 } },
+diff --git a/ggml/src/ggml-metal/kernels/mul_mv_mma.metal b/ggml/src/ggml-metal/kernels/mul_mv_mma.metal
+index 623de66..2323b3d 100644
+--- a/ggml/src/ggml-metal/kernels/mul_mv_mma.metal
++++ b/ggml/src/ggml-metal/kernels/mul_mv_mma.metal
+@@ -649,6 +649,179 @@ template [[host_name("kernel_mul_mv_mma_q5_K_f32_nt1_rt2")]] kernel mul_mv_mma_t
+ template [[host_name("kernel_mul_mv_mma_q5_K_f32_nt2_rt2")]] kernel mul_mv_mma_t kernel_mul_mv_mma_q5_K_f32<2, 2>;
+ template [[host_name("kernel_mul_mv_mma_q5_K_f32_nt4_rt2")]] kernel mul_mv_mma_t kernel_mul_mv_mma_q5_K_f32<4, 2>;
+ 
++// q4_K fragments for one qs word: lo holds low-nibble 4-bit quants, hi holds 16*high-nibble quants.
++inline void mul_mv_mma_q4_K_frags(uint q, thread half2 * lo, thread half2 * hi) {
++    const ushort2 qw = as_type<ushort2>(q);
++
++    lo[0] = mul_mv_mma_1024_plus( qw       & 0x000F) - mma_f16_1024;
++    lo[1] = mul_mv_mma_1024_plus((qw >> 8) & 0x000F) - mma_f16_1024;
++    hi[0] = mul_mv_mma_1024_plus( qw       & 0x00F0) - mma_f16_1024;
++    hi[1] = mul_mv_mma_1024_plus((qw >> 8) & 0x00F0) - mma_f16_1024;
++}
++
++struct mul_mv_mma_q4_K_a {
++    uint2 q;
++    uint  sc[3];
++    uint  dm;
++};
++
++template<short NT>
++inline void load_q4_K_mma_a(device const block_q4_K * const x[NT], int ip, short fn, thread mul_mv_mma_q4_K_a * a) {
++    constexpr short pairs = QK_K/64;
++
++    FOR_UNROLL (short t = 0; t < NT; ++t) {
++        device const block_q4_K * xb = x[t] + ip/pairs;
++        device const uint * sp = (device const uint *) xb->scales;
++
++        a[t].q     = *((device const uint2 *) (xb->qs + 32*(ip%pairs)) + fn/2);
++        a[t].sc[0] = sp[0];
++        a[t].sc[1] = sp[1];
++        a[t].sc[2] = sp[2];
++        a[t].dm    = *((device const uint *) xb);
++    }
++}
++
++template<short RT>
++inline void load_q4_K_mma_b_h(device const float2 * const y[RT][2], int ip, thread half2 (*xs)[2][2][2]) {
++    FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
++        FOR_UNROLL (short e = 0; e < 2; ++e) {
++            FOR_UNROLL (short h = 0; h < 2; ++h) {
++                xs[rt][e][h][0] = half2(y[rt][e][ip*32 + h*16 + 0]);
++                xs[rt][e][h][1] = half2(y[rt][e][ip*32 + h*16 + 2]);
++            }
++        }
++    }
++}
++
++// few-row mat-mat for q4_K over pairs of 32-weight sub-blocks using native half8x8 x half8x8 -> float8x8 MMA.
++template<short NT, short RT>
++kernel void kernel_mul_mv_mma_q4_K_f32(
++        constant ggml_metal_kargs_mul_mv_ext & args,
++        device const char * src0,
++        device const char * src1,
++        device       char * dst,
++        device const char * src2,
++        threadgroup  char * shmem [[threadgroup(0)]],
++        uint3  tgpig[[threadgroup_position_in_grid]],
++        ushort tiisg[[thread_index_in_simdgroup]],
++        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
++    const short NSG = FC_mul_mv_mma_nsg;
++
++    constexpr float hi_scale = 1.0f/16;
++    constexpr short pairs    = QK_K/64;
++
++    const mul_mv_mma_tile tile = mul_mv_mma_tile_init<NT, RT>(args, tgpig, tiisg);
++
++    device const block_q4_K * x[NT];
++    FOR_UNROLL (short t = 0; t < NT; ++t) {
++        x[t] = (device const block_q4_K *) mul_mv_mma_src0_row(tile, args, src0, t);
++    }
++
++    device const float2 * y[RT][2];
++    FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
++        FOR_UNROLL (short e = 0; e < 2; ++e) {
++            y[rt][e] = (device const float2 *) (mul_mv_mma_src1_row(tile, args, src1, rt, e) + 8*(tile.fm/2) + 2*(tile.fm%2));
++        }
++    }
++
++    float acc[RT][NT][2] = {};
++
++    const int np = FC_mul_mv_mma_ne00/64;
++
++    mul_mv_mma_q4_K_a an[NT];
++    half2 xn[RT][2][2][2];
++
++    const int ip0 = min((int) sgitg, np - 1);
++    load_q4_K_mma_a  <NT>(x, ip0, tile.fn, an);
++    load_q4_K_mma_b_h<RT>(y, ip0, xn);
++
++    for (int ip = sgitg; ip < np; ip += NSG) {
++        const short p = ip%pairs;
++
++        mul_mv_mma_q4_K_a ac[NT];
++        half2 xs[RT][2][2][2];
++        FOR_UNROLL (short t = 0; t < NT; ++t) {
++            ac[t] = an[t];
++        }
++        FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
++            FOR_UNROLL (short e = 0; e < 2; ++e) {
++                FOR_UNROLL (short h = 0; h < 2; ++h) {
++                    xs[rt][e][h][0] = xn[rt][e][h][0];
++                    xs[rt][e][h][1] = xn[rt][e][h][1];
++                }
++            }
++        }
++
++        const int ipn = min(ip + NSG, np - 1);
++        load_q4_K_mma_a  <NT>(x, ipn, tile.fn, an);
++        load_q4_K_mma_b_h<RT>(y, ipn, xn);
++
++        float c[RT][2][2];
++        FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
++            FOR_UNROLL (short e = 0; e < 2; ++e) {
++                FOR_UNROLL (short h = 0; h < 2; ++h) {
++                    const float2 v0 = float2(xs[rt][e][h][0]);
++                    const float2 v1 = float2(xs[rt][e][h][1]);
++                    float u = v0.x + v0.y + v1.x + v1.y;
++                    u += simd_shuffle_xor(u, 2);
++                    u += simd_shuffle_xor(u, 4);
++                    u += simd_shuffle_xor(u, 16);
++                    c[rt][e][h] = u;
++                }
++            }
++        }
++
++        FOR_UNROLL (short t = 0; t < NT; ++t) {
++            const float2 dm  = float2(as_type<half2>(ac[t].dm));
++            const float2 sm0 = mul_mv_mma_q5_K_scale_min(ac[t].sc, 2*p + 0);
++            const float2 sm1 = mul_mv_mma_q5_K_scale_min(ac[t].sc, 2*p + 1);
++
++            half2 a[2][2][2];
++            mul_mv_mma_q4_K_frags(ac[t].q.x, a[0][0], a[1][0]);
++            mul_mv_mma_q4_K_frags(ac[t].q.y, a[0][1], a[1][1]);
++
++            FOR_UNROLL (short hh = 0; hh < 2; ++hh) {
++                simdgroup_float8x8 mp[RT];
++                FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
++                    mp[rt] = make_filled_simdgroup_matrix<float, 8>(0.0f);
++                }
++
++                FOR_UNROLL (short s = 0; s < 4; ++s) {
++                    simdgroup_half8x8 ma;
++                    ma.thread_elements()[0] = a[hh][s/2][s%2].x;
++                    ma.thread_elements()[1] = a[hh][s/2][s%2].y;
++
++                    FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
++                        simdgroup_half8x8 mb;
++                        mb.thread_elements()[0] = s % 2 == 0 ? xs[rt][0][hh][s/2].x : xs[rt][0][hh][s/2].y;
++                        mb.thread_elements()[1] = s % 2 == 0 ? xs[rt][1][hh][s/2].x : xs[rt][1][hh][s/2].y;
++
++                        simdgroup_multiply_accumulate(mp[rt], ma, mb, mp[rt]);
++                    }
++                }
++
++                const float2 smh = hh == 0 ? sm0 : sm1;
++                const float  dsc = dm.x*smh.x*(hh == 0 ? 1.0f : hi_scale);
++                const float  dmn = dm.y*smh.y;
++
++                FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
++                    acc[rt][t][0] = fma(dsc, mp[rt].thread_elements()[0], fma(-dmn, c[rt][0][hh], acc[rt][t][0]));
++                    acc[rt][t][1] = fma(dsc, mp[rt].thread_elements()[1], fma(-dmn, c[rt][1][hh], acc[rt][t][1]));
++                }
++            }
++        }
++    }
++
++    mul_mv_mma_store<NT, RT>(acc, args, src2, dst, shmem, tile, tiisg, sgitg);
++}
++
++template [[host_name("kernel_mul_mv_mma_q4_K_f32_nt1_rt1")]] kernel mul_mv_mma_t kernel_mul_mv_mma_q4_K_f32<1, 1>;
++template [[host_name("kernel_mul_mv_mma_q4_K_f32_nt2_rt1")]] kernel mul_mv_mma_t kernel_mul_mv_mma_q4_K_f32<2, 1>;
++template [[host_name("kernel_mul_mv_mma_q4_K_f32_nt4_rt1")]] kernel mul_mv_mma_t kernel_mul_mv_mma_q4_K_f32<4, 1>;
++template [[host_name("kernel_mul_mv_mma_q4_K_f32_nt1_rt2")]] kernel mul_mv_mma_t kernel_mul_mv_mma_q4_K_f32<1, 2>;
++template [[host_name("kernel_mul_mv_mma_q4_K_f32_nt2_rt2")]] kernel mul_mv_mma_t kernel_mul_mv_mma_q4_K_f32<2, 2>;
++template [[host_name("kernel_mul_mv_mma_q4_K_f32_nt4_rt2")]] kernel mul_mv_mma_t kernel_mul_mv_mma_q4_K_f32<4, 2>;
++
+ // few-row mat-mat for any type with a 16-weight dequantizer: a lane dequantizes 16 consecutive weights of a 64-weight chunk once for all src1 rows.
+ // MMA step s at MMA-k index j reads chunk weight 16*(j/2) + 8*(j%2) + s.
+ template<short NT, short RT, typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread float4x4 &)>
+@@ -750,7 +923,6 @@ MUL_MV_MMA_GEN("f16",  half4x4,    1,     dequantize_f16)
+ MUL_MV_MMA_GEN("q4_1", block_q4_1, 2,     dequantize_q4_1)
+ MUL_MV_MMA_GEN("q5_0", block_q5_0, 2,     dequantize_q5_0)
+ MUL_MV_MMA_GEN("q5_1", block_q5_1, 2,     dequantize_q5_1)
+-MUL_MV_MMA_GEN("q4_K", block_q4_K, QK_NL, dequantize_q4_K)
+ MUL_MV_MMA_GEN("q6_K", block_q6_K, QK_NL, dequantize_q6_K)
+ 
+ #if defined(GGML_METAL_HAS_BF16)
+diff --git a/include/llama.h b/include/llama.h
+index ad6da2f..4fd556a 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -774,6 +774,14 @@ extern "C" {
+             size_t n_adapters,
+             float * scales);
+ 
++    // how llama_set_adapter_cvec applies the vector per layer (the graph side):
++    //   ADD     : h <- h + d
++    //   PROJECT : h <- h - s (h . v) v, v = d/|d|, s = |d|, per residual stream of every token
++    enum llama_cvec_mode {
++        LLAMA_CVEC_MODE_ADD     = 0,
++        LLAMA_CVEC_MODE_PROJECT = 1,
++    };
++
+     // Apply a loaded control vector to a llama_context, or if data is NULL, clear
+     // the currently loaded vector.
+     // n_embd should be the size of a single layer's control, and data should point
+@@ -786,7 +794,8 @@ extern "C" {
+                           size_t   len,
+                          int32_t   n_embd,
+                          int32_t   il_start,
+-                         int32_t   il_end);
++                         int32_t   il_end,
++                         int32_t   mode);
+ 
+     //
+     // Memory
+diff --git a/src/llama-adapter.cpp b/src/llama-adapter.cpp
+index 34651d6..3dacfb6 100644
+--- a/src/llama-adapter.cpp
++++ b/src/llama-adapter.cpp
+@@ -7,6 +7,7 @@
+ #include <map>
+ #include <cassert>
+ #include <cerrno>
++#include <cmath>
+ #include <cstring>
+ #include <sstream>
+ #include <stdexcept>
+@@ -99,13 +100,15 @@ bool llama_adapter_cvec::apply(
+         size_t len,
+         int32_t n_embd,
+         int32_t il_start,
+-        int32_t il_end) {
++        int32_t il_end,
++        int32_t mode) {
+     const auto & hparams = model.hparams;
+ 
+     if (data == nullptr) {
+         // disable the current control vector (but leave allocated for later)
+         layer_start = -1;
+         layer_end   = -1;
++        mode_       = LLAMA_CVEC_MODE_ADD;
+         return true;
+     }
+ 
+@@ -122,13 +125,37 @@ bool llama_adapter_cvec::apply(
+ 
+     layer_start = il_start;
+     layer_end   = il_end;
++    mode_       = mode;
++
++    std::vector<float> tmp(n_embd);
+ 
+     for (size_t il = 1; il < hparams.n_layer(); il++) {
+         assert(tensors[il] != nullptr);
+ 
+         const size_t off = n_embd * (il - 1); // buffer doesn't have data for layer 0, since it's never present
+         if (off + n_embd <= len) {
+-            ggml_backend_tensor_set(tensors[il], data + off, 0, n_embd * ggml_element_size(tensors[il]));
++            if (mode == LLAMA_CVEC_MODE_PROJECT) {
++                // store w = (d / |d|) * sqrt(|d|) = d / sqrt(|d|) so h - s (h . v) v == h - (h . w) w
++                const float * d = data + off;
++
++                float sq = 0.0f;
++                for (int32_t i = 0; i < n_embd; i++) {
++                    sq += d[i] * d[i];
++                }
++                const float nrm = sqrtf(sq);
++
++                if (nrm > 0.0f) {
++                    const float inv_sqrt = 1.0f / sqrtf(nrm);
++                    for (int32_t i = 0; i < n_embd; i++) {
++                        tmp[i] = d[i] * inv_sqrt;
++                    }
++                } else {
++                    std::fill(tmp.begin(), tmp.end(), 0.0f);
++                }
++                ggml_backend_tensor_set(tensors[il], tmp.data(), 0, n_embd * ggml_element_size(tensors[il]));
++            } else {
++                ggml_backend_tensor_set(tensors[il], data + off, 0, n_embd * ggml_element_size(tensors[il]));
++            }
+         }
+     }
+ 
+diff --git a/src/llama-adapter.h b/src/llama-adapter.h
+index f0b1e50..2a4486a 100644
+--- a/src/llama-adapter.h
++++ b/src/llama-adapter.h
+@@ -19,19 +19,25 @@ struct llama_adapter_cvec {
+ 
+     ggml_tensor * apply_to(ggml_context * ctx, ggml_tensor * cur, int  il) const;
+ 
++    int mode() const {
++        return mode_;
++    }
++
+     bool apply(
+             const llama_model & model,
+             const float * data,
+             size_t len,
+             int32_t n_embd,
+             int32_t il_start,
+-            int32_t il_end);
++            int32_t il_end,
++            int32_t mode);
+ 
+ private:
+     bool init(const llama_model & model);
+ 
+     int32_t layer_start = -1;
+     int32_t layer_end   = -1;
++    int32_t mode_       = LLAMA_CVEC_MODE_ADD;
+ 
+     std::vector<ggml_context_ptr> ctxs;
+     std::vector<ggml_backend_buffer_ptr> bufs;
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 45c5670..f77d635 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -2129,10 +2129,11 @@ bool llama_context::set_adapter_cvec(
+                  size_t   len,
+                 int32_t   n_embd,
+                 int32_t   il_start,
+-                int32_t   il_end) {
+-    LLAMA_LOG_DEBUG("%s: il_start = %d, il_end = %d\n", __func__, il_start, il_end);
++                int32_t   il_end,
++                int32_t   mode) {
++    LLAMA_LOG_DEBUG("%s: il_start = %d, il_end = %d, mode = %d\n", __func__, il_start, il_end, mode);
+ 
+-    bool res = cvec->apply(model, data, len, n_embd, il_start, il_end);
++    bool res = cvec->apply(model, data, len, n_embd, il_start, il_end, mode);
+ 
+     sched_need_reserve = true;
+ 
+@@ -5350,8 +5351,9 @@ int32_t llama_set_adapter_cvec(
+                size_t   len,
+               int32_t   n_embd,
+               int32_t   il_start,
+-              int32_t   il_end) {
+-    bool res = ctx->set_adapter_cvec(data, len, n_embd, il_start, il_end);
++              int32_t   il_end,
++              int32_t   mode) {
++    bool res = ctx->set_adapter_cvec(data, len, n_embd, il_start, il_end, mode);
+ 
+     return res ? 0 : -1;
+ }
+diff --git a/src/llama-context.h b/src/llama-context.h
+index 3a6bb23..c6b7d08 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -152,7 +152,8 @@ struct llama_context {
+                  size_t   len,
+                 int32_t   n_embd,
+                 int32_t   il_start,
+-                int32_t   il_end);
++                int32_t   il_end,
++                int32_t   mode);
+ 
+     // process a single ubatch with a specific graph type
+     // if memory_context is provided, it will be applied first to the context's memory
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 21967fd..746409d 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -1833,6 +1833,36 @@ void llm_graph_context::cb(ggml_tensor * cur, const char * name, int il) const {
+ ggml_tensor * llm_graph_context::build_cvec(
+          ggml_tensor * cur,
+                  int   il) const {
++    ggml_tensor * dir = cvec->tensor_for(il);
++    if (dir == nullptr) {
++        return cur;
++    }
++
++    if (cvec->mode() == LLAMA_CVEC_MODE_PROJECT) {
++        // h <- h - s (h . v) v == h - (h . w) w, where dir holds w = sqrt(s) * v.
++        // Computing dot via mul_mat(w^T, cur) avoids allocating/reading a full [n_embd, N]
++        // intermediate buffer (unlike mul + sum_rows) and saves 2 kernel launches per layer.
++        const bool rank3 = ggml_n_dims(cur) > 2;
++        ggml_tensor * cur2d = cur;
++        if (rank3) {
++            if (!ggml_is_contiguous(cur2d)) {
++                cur2d = ggml_cont(ctx0, cur2d);
++            }
++            cur2d = ggml_reshape_2d(ctx0, cur2d, cur2d->ne[0], cur2d->ne[1] * cur2d->ne[2]);
++        }
++
++        ggml_tensor * w_col = ggml_reshape_2d(ctx0, dir, dir->ne[0], 1); // [n_embd, 1]
++        ggml_tensor * dot   = ggml_mul_mat(ctx0, w_col, cur2d);          // [1, streams*tokens]
++
++        ggml_tensor * a    = ggml_reshape_2d(ctx0, dir, 1, dir->ne[0]);  // [1, n_embd]
++        ggml_tensor * corr = ggml_mul_mat(ctx0, a, dot);                 // [n_embd, streams*tokens]
++        if (rank3) {
++            corr = ggml_reshape_3d(ctx0, corr, dir->ne[0], cur->ne[1], cur->ne[2]);
++        }
++
++        return ggml_sub(ctx0, cur, corr);
++    }
++
+     return cvec->apply_to(ctx0, cur, il);
+ }
+ 
+@@ -1938,12 +1968,11 @@ ggml_tensor * llm_graph_context::build_lora_mm(
+         const float adapter_scale = lora.second;
+         const float scale = lw->get_scale(lora.first->alpha, adapter_scale);
+ 
+-        ggml_tensor * ab_cur = ggml_mul_mat(
+-                ctx0, lw->b,
+-                ggml_mul_mat(ctx0, lw->a, cur)
+-                );
+-
+-        ab_cur = ggml_scale(ctx0, ab_cur, scale);
++        ggml_tensor * a_cur = ggml_mul_mat(ctx0, lw->a, cur);
++        if (scale != 1.0f) {
++            a_cur = ggml_scale(ctx0, a_cur, scale);
++        }
++        ggml_tensor * ab_cur = ggml_mul_mat(ctx0, lw->b, a_cur);
+         res = ggml_add(ctx0, res, ab_cur);
+     }
+ 
+diff --git a/src/models/muse-glimmer.cpp b/src/models/muse-glimmer.cpp
+index 88311ad..55529f6 100644
+--- a/src/models/muse-glimmer.cpp
++++ b/src/models/muse-glimmer.cpp
+@@ -93,6 +93,15 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
+             auto [Qcur, Kcur, Vcur] = build_qkv(model.layers[il], cur,
+                     n_embd_head, n_head, n_head_kv, il);
+ 
++            // Schedule attention output gate before SDPA when attn_inp is not shrunk by inp_out_ids,
++            // keeping attn_inp hot in L1/L2 alongside Q/K/V projections.
++            const bool shrink_last = (il == n_layer - 1 && inp_out_ids != nullptr);
++            ggml_tensor * gate = nullptr;
++            if (!shrink_last) {
++                gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp);
++                cb(gate, "attn_gate_proj", il);
++            }
++
+             // QK-norm. attn_q_norm weight was synthesized at conversion to broadcast
+             // qk_scale_factor across head_dim; attn_k_norm is identity (ones).
+             Qcur = build_norm(Qcur, model.layers[il].attn_q_norm, NULL, LLM_NORM_RMS, il);
+@@ -112,16 +121,14 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
+                     Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
+             cb(cur, "attn_out", il);
+ 
+-            if (il == n_layer - 1 && inp_out_ids) {
++            if (shrink_last) {
+                 cur      = ggml_get_rows(ctx0, cur,      inp_out_ids);
+                 attn_inp = ggml_get_rows(ctx0, attn_inp, inp_out_ids);
+                 inpSA    = ggml_get_rows(ctx0, inpSA,    inp_out_ids);
++                gate     = build_lora_mm(model.layers[il].wqkv_gate, attn_inp);
++                cb(gate, "attn_gate_proj", il);
+             }
+ 
+-            // gate = wqkv_gate @ attn_inp (from pre-attn hidden state)
+-            ggml_tensor * gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp);
+-            cb(gate, "attn_gate_proj", il);
+-
+             gate = ggml_sigmoid(ctx0, gate);
+             cb(gate, "attn_gate_sig", il);
+             cur = ggml_mul(ctx0, cur, gate);
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index dffebc9..f349e03 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -5171,16 +5171,31 @@ private:
+         //       for now, always re-evaluate for simplicity
+         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
+         if (spec) {
+-            bool ok = true;
+-            queue_tasks.yield_to_queue([&]() {
+-                ok = common_speculative_process(spec.get(), batch.view);
+-            });
++            bool skip_spec_process = false;
++            const int32_t swa_bound = common_speculative_swa_bound(spec.get());
++            if (swa_bound > 0 && !has_output && batch.view.size() > 0) {
++                skip_spec_process = true;
++                for (int i = off; i < off + batch.view.size(); ++i) {
++                    const server_slot * s = get_slot_by_id(batch.tokens[i].id_slot);
++                    if (!s || s->state != SLOT_STATE_PROCESSING_PROMPT || !s->task ||
++                        ((int64_t) s->task->n_tokens() - 1 - (int64_t) batch.tokens[i].pos[0]) < swa_bound) {
++                        skip_spec_process = false;
++                        break;
++                    }
++                }
++            }
++            if (!skip_spec_process) {
++                bool ok = true;
++                queue_tasks.yield_to_queue([&]() {
++                    ok = common_speculative_process(spec.get(), batch.view);
++                });
+ 
+-            if (!ok) {
+-                SRV_ERR("%s", "failed to process speculative batch\n");
++                if (!ok) {
++                    SRV_ERR("%s", "failed to process speculative batch\n");
+ 
+-                // TODO: handle error
+-                throw std::runtime_error("failed to process speculative batch");
++                    // TODO: handle error
++                    throw std::runtime_error("failed to process speculative batch");
++                }
+             }
+         }
+ 

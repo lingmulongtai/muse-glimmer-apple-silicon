@@ -1,0 +1,17 @@
+diff --git a/ggml/src/ggml-metal/ggml-metal-tuning.cpp b/ggml/src/ggml-metal/ggml-metal-tuning.cpp
+index 0fe5027..99db98e 100644
+--- a/ggml/src/ggml-metal/ggml-metal-tuning.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-tuning.cpp
+@@ -281,9 +281,12 @@ constexpr fa_vec_entry_t fa_vec_tuned_table[] = {
+     { { 8, GGML_TYPE_F16, 64, 64, 3, 2 }, { 1, 2 } },
+     { { 8, GGML_TYPE_F16, 64, 64, 3, 3 }, { 2, 4 } },
+     { { 8, GGML_TYPE_F16, 64, 64, 3, 4 }, { 1, 2 } },
++    { { 8, GGML_TYPE_F16, 128, 128, 1, 4 }, { 4, 4 } },
+     { { 8, GGML_TYPE_F16, 128, 128, 2, 2 }, { 1, 4 } },
++    { { 8, GGML_TYPE_F16, 128, 128, 2, 4 }, { 4, 4 } },
+     { { 8, GGML_TYPE_F16, 128, 128, 3, 2 }, { 1, 4 } },
+     { { 8, GGML_TYPE_F16, 128, 128, 3, 3 }, { 2, 4 } },
++    { { 8, GGML_TYPE_F16, 128, 128, 3, 4 }, { 4, 4 } },
+     { { 8, GGML_TYPE_F16, 192, 128, 1, 0 }, { 1, 4 } },
+     { { 8, GGML_TYPE_F16, 192, 128, 1, 1 }, { 1, 4 } },
+     { { 8, GGML_TYPE_F16, 192, 128, 1, 2 }, { 1, 4 } },

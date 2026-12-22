@@ -1,0 +1,62 @@
+diff --git a/src/models/muse-glimmer.cpp b/src/models/muse-glimmer.cpp
+index 88311ad..55529f6 100644
+--- a/src/models/muse-glimmer.cpp
++++ b/src/models/muse-glimmer.cpp
+@@ -93,6 +93,15 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
+             auto [Qcur, Kcur, Vcur] = build_qkv(model.layers[il], cur,
+                     n_embd_head, n_head, n_head_kv, il);
+ 
++            // Schedule attention output gate before SDPA when attn_inp is not shrunk by inp_out_ids,
++            // keeping attn_inp hot in L1/L2 alongside Q/K/V projections.
++            const bool shrink_last = (il == n_layer - 1 && inp_out_ids != nullptr);
++            ggml_tensor * gate = nullptr;
++            if (!shrink_last) {
++                gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp);
++                cb(gate, "attn_gate_proj", il);
++            }
++
+             // QK-norm. attn_q_norm weight was synthesized at conversion to broadcast
+             // qk_scale_factor across head_dim; attn_k_norm is identity (ones).
+             Qcur = build_norm(Qcur, model.layers[il].attn_q_norm, NULL, LLM_NORM_RMS, il);
+@@ -112,16 +121,14 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
+                     Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
+             cb(cur, "attn_out", il);
+ 
+-            if (il == n_layer - 1 && inp_out_ids) {
++            if (shrink_last) {
+                 cur      = ggml_get_rows(ctx0, cur,      inp_out_ids);
+                 attn_inp = ggml_get_rows(ctx0, attn_inp, inp_out_ids);
+                 inpSA    = ggml_get_rows(ctx0, inpSA,    inp_out_ids);
++                gate     = build_lora_mm(model.layers[il].wqkv_gate, attn_inp);
++                cb(gate, "attn_gate_proj", il);
+             }
+ 
+-            // gate = wqkv_gate @ attn_inp (from pre-attn hidden state)
+-            ggml_tensor * gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp);
+-            cb(gate, "attn_gate_proj", il);
+-
+             gate = ggml_sigmoid(ctx0, gate);
+             cb(gate, "attn_gate_sig", il);
+             cur = ggml_mul(ctx0, cur, gate);
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 21967fd..746409d 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -1938,12 +1968,11 @@ ggml_tensor * llm_graph_context::build_lora_mm(
+         const float adapter_scale = lora.second;
+         const float scale = lw->get_scale(lora.first->alpha, adapter_scale);
+ 
+-        ggml_tensor * ab_cur = ggml_mul_mat(
+-                ctx0, lw->b,
+-                ggml_mul_mat(ctx0, lw->a, cur)
+-                );
+-
+-        ab_cur = ggml_scale(ctx0, ab_cur, scale);
++        ggml_tensor * a_cur = ggml_mul_mat(ctx0, lw->a, cur);
++        if (scale != 1.0f) {
++            a_cur = ggml_scale(ctx0, a_cur, scale);
++        }
++        ggml_tensor * ab_cur = ggml_mul_mat(ctx0, lw->b, a_cur);
+         res = ggml_add(ctx0, res, ab_cur);
+     }
+ 
