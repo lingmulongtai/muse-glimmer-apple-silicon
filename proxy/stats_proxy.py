@@ -42,17 +42,27 @@ UPSTREAM_MODEL = os.environ.get("MUSE_UPSTREAM_MODEL", "").strip()
 DEFAULT_EFFORT = os.environ.get("MUSE_DEFAULT_EFFORT", "low")
 DEFAULT_TEMP_RAW = os.environ.get("MUSE_DEFAULT_TEMP", "0.55").strip()
 DEFAULT_TEMP = float(DEFAULT_TEMP_RAW) if DEFAULT_TEMP_RAW else None
-PREFILL_DELAY_SEC = float(os.environ.get("MUSE_PREFILL_DELAY", "2.5"))
-PREFILL_POLL_SEC = float(os.environ.get("MUSE_PREFILL_POLL", "3.0"))
+PREFILL_DELAY_SEC = float(os.environ.get("MUSE_PREFILL_DELAY", "3.5"))
+PREFILL_POLL_SEC = float(os.environ.get("MUSE_PREFILL_POLL", "2.0"))
+PREFILL_EMIT_STEP_PCT = int(os.environ.get("MUSE_PREFILL_STEP_PCT", "12"))
+PREFILL_EMIT_MAX_GAP_SEC = float(os.environ.get("MUSE_PREFILL_MAX_GAP", "12.0"))
+SERVER_LOG_PATH = os.environ.get(
+    "MUSE_SERVER_LOG",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "server.log"),
+)
 BG_MAX_TOKENS = int(os.environ.get("MUSE_BG_MAX_TOKENS", "96"))
 BG_TEMP = float(os.environ.get("MUSE_BG_TEMP", "0.2"))
 CANON_TOOLS = os.environ.get("MUSE_CANON_TOOLS", "1") != "0"
 TEMP_CHAT_SLIM = os.environ.get("MUSE_TEMP_CHAT_SLIM", "1") != "0"
 SLIM_DIR_MATCH = os.environ.get("MUSE_SLIM_DIR_MATCH", "temp-chats").strip()
 
-# Patterns for cleaning previously injected status lines from history
+# Patterns for cleaning previously injected status lines/blocks from history
 _FOOTER_RE = re.compile(r"\n*(?:---\n)?\*?⚡ [^\n]*\*?\s*$")
+_PREFILL_BLOCK_RE = re.compile(r"```text\n\$ prefill[\s\S]*?```\n*", re.MULTILINE)
 _PREFILL_LINE_RE = re.compile(r"^(?:⏳ Prefill:[^\n]*|✅ Prefill done[^\n]*)\n?", re.MULTILINE)
+_SERVER_PROGRESS_RE = re.compile(
+    r"task\s+(\d+)\s*\|\s*prompt processing,\s*n_tokens\s*=\s*(\d+),\s*progress\s*=\s*([0-9.]+),\s*t\s*=\s*([0-9.]+)\s*s\s*/\s*([0-9.]+)"
+)
 
 # Ephemeral coding-agent per-session MCP & codemode server prefixes
 _EPHEMERAL_T3_CODE_RE = re.compile(r"(?<![A-Za-z0-9_-])(t3-code)-([0-9a-f]{8,32})(?![0-9a-fA-F-])")
@@ -189,7 +199,8 @@ def start_disconnect_watcher(
 def strip_injected_text(text: str) -> str:
     if not text:
         return text
-    cleaned = _PREFILL_LINE_RE.sub("", text)
+    cleaned = _PREFILL_BLOCK_RE.sub("", text)
+    cleaned = _PREFILL_LINE_RE.sub("", cleaned)
     cleaned = _FOOTER_RE.sub("", cleaned)
     return cleaned.strip() if cleaned != text and not text.startswith(" ") else cleaned
 
@@ -687,6 +698,58 @@ def fmt_k(n: int) -> str:
     return str(n)
 
 
+def fmt_eta(sec: float) -> str:
+    s = max(0, int(round(sec)))
+    if s >= 60:
+        return f"{s // 60}m{s % 60:02d}s"
+    return f"{s}s"
+
+
+def read_task_progress_from_log(task_id: int) -> tuple[float, float] | None:
+    """Read latest (progress, avg_tps) for llama-server task_id from server.log tail."""
+    if not task_id or not SERVER_LOG_PATH:
+        return None
+    try:
+        with open(SERVER_LOG_PATH, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - 8192))
+            chunk = f.read().decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    found = None
+    for m in _SERVER_PROGRESS_RE.finditer(chunk):
+        if int(m.group(1)) == task_id:
+            found = (float(m.group(3)), float(m.group(5)))
+    return found
+
+
+def format_prefill_bar_line(
+    proc: int,
+    total_new: int | None,
+    tps: float | None,
+    done: bool = False,
+) -> str:
+    """Format a compact <=36-char monospace cmd progress line (never wraps on mobile)."""
+    tps_s = f"{int(round(tps)):3d}t/s" if (tps is not None and tps > 0) else "   -- "
+    if total_new and total_new > 0:
+        ratio = 1.0 if done else max(0.0, min(0.99, proc / total_new))
+        pct = 100 if done else int(round(ratio * 100))
+        filled = 10 if done else min(10, int(round(ratio * 10)))
+        bar = "█" * filled + "░" * (10 - filled)
+        tok_s = f"{fmt_k(total_new if done else proc):>5s}"
+        if done:
+            tail = "  done"
+        elif tps and tps > 1.0:
+            tail = f"{fmt_eta((total_new - proc) / tps):>6s}"
+        else:
+            tail = "    --"
+        return f"[{bar}] {pct:3d}% {tok_s} {tps_s}{tail}\n"
+    tok_s = f"{fmt_k(proc):>5s}"
+    tail = "  done" if done else ""
+    return f"  {tok_s} tok  {tps_s}{tail}\n"
+
+
 def format_stats(
     timings: dict | None,
     usage: dict | None,
@@ -1143,6 +1206,10 @@ class ProxyHandler(BaseHTTPRequestHandler):
         state = {
             "sent_role": False,
             "emitted_prefill": False,
+            "prefill_fence_open": False,
+            "prefill_last_proc": 0,
+            "prefill_last_total_new": None,
+            "prefill_last_tps": None,
             "template": {
                 "id": f"chatcmpl-local-{int(time.time())}",
                 "created": int(time.time()),
@@ -1169,6 +1236,9 @@ class ProxyHandler(BaseHTTPRequestHandler):
             if stop_ev.wait(PREFILL_DELAY_SEC):
                 return
             last_proc = -1
+            last_emitted_pct = -999
+            last_emit_t = 0.0
+            header_emitted = False
             prev_proc = 0
             prev_t = time.monotonic()
             while not stop_ev.is_set() and not first_token_ev.is_set():
@@ -1184,15 +1254,53 @@ class ProxyHandler(BaseHTTPRequestHandler):
                         s = max(candidates, key=lambda x: int(x.get("n_prompt_tokens") or 0))
                         proc = int(s.get("n_prompt_tokens_processed") or 0)
                         cache = int(s.get("n_prompt_tokens_cache") or 0)
+                        task_id = int(s.get("id_task") or 0)
                         if proc != last_proc and proc > 0:
                             now = time.monotonic()
                             dt = max(now - prev_t, 0.1)
-                            speed_str = ""
-                            if prev_proc > 0 and proc > prev_proc:
-                                speed_str = f" · {(proc - prev_proc) / dt:.0f} tok/s"
-                            cache_str = f" (cache {fmt_k(cache)})" if cache > 0 else ""
-                            msg = f"⏳ Prefill: {proc:,} tok{speed_str}{cache_str}\n"
-                            ev_q.put(("prefill", msg))
+                            inst_tps = (proc - prev_proc) / dt if (prev_proc > 0 and proc > prev_proc) else None
+                            total_new: int | None = None
+                            avg_tps: float | None = inst_tps
+                            prog_info = read_task_progress_from_log(task_id)
+                            if prog_info:
+                                f_prog, log_tps = prog_info
+                                if log_tps > 0:
+                                    avg_tps = log_tps
+                                if 0.005 < f_prog <= 1.0:
+                                    est_total = max(cache + proc, int(round((cache + proc) / f_prog)))
+                                    total_new = max(proc, est_total - cache)
+
+                            # Wait briefly for llama-server's first 3s progress log so line 1 already has total/bar/ETA
+                            if not header_emitted and total_new is None and (now - t0) < (PREFILL_DELAY_SEC + 3.0):
+                                last_proc = proc
+                                prev_proc = proc
+                                prev_t = now
+                                continue
+
+                            pct = int(round(100.0 * proc / total_new)) if (total_new and total_new > 0) else None
+                            should_emit = (
+                                not header_emitted
+                                or (pct is not None and pct - last_emitted_pct >= PREFILL_EMIT_STEP_PCT)
+                                or (now - last_emit_t >= PREFILL_EMIT_MAX_GAP_SEC)
+                            )
+                            if should_emit:
+                                prefix = ""
+                                if not header_emitted:
+                                    if total_new:
+                                        hdr = (
+                                            f"$ prefill +{fmt_k(total_new)} (cache {fmt_k(cache)})"
+                                            if cache > 0
+                                            else f"$ prefill {fmt_k(total_new)} (cache 0)"
+                                        )
+                                    else:
+                                        hdr = f"$ prefill (cache {fmt_k(cache)})" if cache > 0 else "$ prefill"
+                                    prefix = f"```text\n{hdr}\n"
+                                    header_emitted = True
+                                line = format_prefill_bar_line(proc, total_new, avg_tps, done=False)
+                                ev_q.put(("prefill", (prefix + line, proc, total_new, avg_tps)))
+                                last_emit_t = now
+                                if pct is not None:
+                                    last_emitted_pct = pct
                             last_proc = proc
                             prev_proc = proc
                             prev_t = now
@@ -1223,8 +1331,22 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 abort_now()
                 return False
 
+        def close_prefill_fence() -> bool:
+            if not state["prefill_fence_open"]:
+                return True
+            state["prefill_fence_open"] = False
+            done_line = format_prefill_bar_line(
+                state["prefill_last_proc"],
+                state["prefill_last_total_new"],
+                state["prefill_last_tps"],
+                done=True,
+            )
+            return write_raw(make_sse_chunk(state["template"], {"reasoning_content": done_line + "```\n\n"}))
+
         def flush_finish_with_stats():
             nonlocal buffered_finish_raw, stats_injected
+            if not close_prefill_fence():
+                return False
             for pending_obj in tc_restorer.flush_pending():
                 if not write_raw(f"data: {json.dumps(pending_obj, ensure_ascii=False)}\n\n".encode("utf-8")):
                     return False
@@ -1265,13 +1387,20 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 if kind == "prefill":
                     if first_token_ev.is_set():
                         continue
+                    msg_txt, p_proc, p_tot, p_tps = val
                     with sent_role_lock:
                         if not state["sent_role"]:
                             if not write_raw(make_sse_chunk(state["template"], {"role": "assistant", "content": None})):
                                 break
                             state["sent_role"] = True
                         state["emitted_prefill"] = True
-                    if not write_raw(make_sse_chunk(state["template"], {"reasoning_content": val})):
+                        state["prefill_fence_open"] = True
+                        state["prefill_last_proc"] = p_proc
+                        if p_tot:
+                            state["prefill_last_total_new"] = p_tot
+                        if p_tps:
+                            state["prefill_last_tps"] = p_tps
+                    if not write_raw(make_sse_chunk(state["template"], {"reasoning_content": msg_txt})):
                         break
                     continue
 
@@ -1353,8 +1482,8 @@ class ProxyHandler(BaseHTTPRequestHandler):
                         if has_real_delta and not first_token_ev.is_set():
                             ttft_sec = time.monotonic() - t0
                             first_token_ev.set()
-                            if state["emitted_prefill"]:
-                                if not write_raw(make_sse_chunk(state["template"], {"reasoning_content": "\n"})):
+                            if state["prefill_fence_open"]:
+                                if not close_prefill_fence():
                                     failed = True
                                     break
 

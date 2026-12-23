@@ -483,6 +483,7 @@ start_proxy() {
   MUSE_DEFAULT_EFFORT="$EFFORT" \
   MUSE_DEFAULT_TEMP="$TEMP" \
   MUSE_TEMP_CHAT_SLIM="$USE_TEMP_SLIM" \
+  MUSE_SERVER_LOG="$LOG_FILE" \
     nohup python3 "$PROXY_SCRIPT" >> "$PROXY_LOG_FILE" 2>&1 < /dev/null &
   local ppid=$!
   echo "$ppid" > "$PROXY_PID_FILE"

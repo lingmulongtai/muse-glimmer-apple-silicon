@@ -240,6 +240,21 @@ class TestStatsProxy(unittest.TestCase):
         self.assertIn("cache 18.8k", line_usage)
         self.assertIn("tok/s", line_usage)
 
+    def test_cmd_prefill_bar_format_and_strip(self):
+        line_mid = sp.format_prefill_bar_line(4864, 24320, 189.6, done=False)
+        line_done = sp.format_prefill_bar_line(24320, 24320, 165.0, done=True)
+        self.assertIn("[██░░░░░░░░]", line_mid)
+        self.assertIn("20%", line_mid)
+        self.assertIn("190t/s", line_mid)
+        self.assertLessEqual(len(line_mid.rstrip("\n")), 38)
+        self.assertIn("[██████████] 100%", line_done)
+        self.assertIn("done", line_done)
+        self.assertLessEqual(len(line_done.rstrip("\n")), 38)
+
+        # History cleaner must strip the entire fenced prefill block cleanly
+        raw = f"```text\n$ prefill 24.3k (cache 0)\n{line_mid}{line_done}```\n\nActual model thought."
+        self.assertEqual(sp.strip_injected_text(raw), "Actual model thought.")
+
     def test_client_disconnect_watcher_propagates_immediately(self):
         import socket
         import threading
