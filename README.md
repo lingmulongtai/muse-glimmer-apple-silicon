@@ -192,4 +192,4 @@ Tune `T0`, `T7`, `T15` from `llama-bench -p 1,8,16` + ~8–10 ms draft time for 
 
 ## License
 
-[MIT](LICENSE)
+[MITNC-1.1](LICENSE)
